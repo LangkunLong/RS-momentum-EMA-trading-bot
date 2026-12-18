@@ -1,10 +1,18 @@
 # CANSLIM Trading Bot
 
+## Current research direction
+
+The current focus is a small **price/volume research agent that improves its own research process** through measured experiments. Agents choose experiments and propose revisions; fixed baselines and evaluation measure the outcome. Use existing saved market data and existing feeds; no new historical data acquisition or fundamental signals are planned for this work.
+
+The M1 implementation is **in progress**, not a proven or deployed trading system. See the [current M1 design](docs/current-research/price-volume-m1-spec.md), [implementation plan](docs/current-research/price-volume-m1-implementation-plan.md), and [tracking issue #168](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/168). Existing paper-trading code and its risk controls remain separate; no broker activity or promotion follows from this plan.
+
+The sections below describe the **existing legacy CANSLIM implementation**, which still uses its configured fundamentals and paper-trading requirements. Those descriptions do not define M1's price/volume-only scope.
+
 A CANSLIM stock scanner, historical portfolio backtester, and Alpaca paper-trading workflow. Market prices and broker state come from Alpaca; financial statements come from Financial Modeling Prep (FMP). Company profiles and institutional data are intentionally skipped in the default free-plan mode.
 
-The project is being stabilized for supervised paper trading. Live-account trading is out of scope.
+The existing paper-trading workflow was designed for supervised operation. M1 focuses first on offline research; live-account trading remains out of scope.
 
-## Strategy and risk defaults
+## Existing CANSLIM strategy and risk defaults
 
 - New entries require the configured CANSLIM, relative-strength, breakout, and market-regime gates.
 - Portfolio risk is 1% of equity per trade.
@@ -13,9 +21,9 @@ The project is being stabilized for supervised paper trading. Live-account tradi
 - Maximum simultaneous positions is five.
 - The backtester supports staged profit-taking, an eight-week hold rule, time/stagnation exits, break-even stops, and bounded relative-strength eviction.
 
-The active values are in `config/settings.py`. Treat older design plans as historical unless the 2026-08-16 stabilization spec explicitly adopts them.
+The existing CANSLIM values are in `config/settings.py`. For the current research direction, use the M1 documents linked above; older plans describe prior work.
 
-## Requirements
+## Requirements for the existing CANSLIM workflow
 
 - Python 3.11 or newer
 - An Alpaca account and API credentials
