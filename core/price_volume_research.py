@@ -1,0 +1,927 @@
+"""Fixed, existing-data price/volume research laboratory for M1."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import math
+import re
+import sqlite3
+from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import numpy as np
+
+from core.backtest_fills import FrictionScenario, apply_friction
+
+
+INPUT_FILES = (
+    "pit_bundle.sqlite3",
+    "bundle_manifest.json",
+    "prices_provenance.json",
+    "pit_price_identity_map.csv",
+)
+IDENTITY_COLUMNS = (
+    "canonical_ticker",
+    "provider_symbol",
+    "identity_asof",
+    "admitted_start",
+    "admitted_end",
+    "chain_id",
+    "continuity_kind",
+    "warmup_predecessor",
+    "factor_anchor",
+    "evidence_url",
+)
+_EXPOSED_METADATA_KEYS = {
+    "bundle_kind",
+    "data_cutoff",
+    "non_tradable_reference_symbols_json",
+    "prices_provenance_sha256",
+    "price_identity_map_sha256",
+    "schema_version",
+}
+
+
+@dataclass(frozen=True)
+class PolicySpec:
+    """The only mutable strategy fields in the M1 research grammar."""
+
+    breakout_sessions: int = 20
+    volume_multiplier: float = 1.5
+    exit_sessions: int = 10
+
+    def __post_init__(self) -> None:
+        if type(self.breakout_sessions) is not int or self.breakout_sessions not in {10, 20, 30, 40, 50, 60}:
+            raise ValueError("breakout_sessions is outside the permitted strategy grammar")
+        if (
+            type(self.volume_multiplier) not in {int, float}
+            or not math.isfinite(float(self.volume_multiplier))
+            or float(self.volume_multiplier) not in {1.0, 1.25, 1.5, 1.75, 2.0}
+        ):
+            raise ValueError("volume_multiplier is outside the permitted strategy grammar")
+        if type(self.exit_sessions) is not int or self.exit_sessions not in {5, 10, 20}:
+            raise ValueError("exit_sessions is outside the permitted strategy grammar")
+
+
+BASE_COST_SCENARIO = FrictionScenario("base", 5, 5, 0)
+STRESS_COST_SCENARIO = FrictionScenario("stress", 12, 13, 0)
+INITIAL_EQUITY_USD = 100_000.0
+MAX_HOLDINGS = 5
+POSITION_FRACTION = 0.20
+DISCONTINUITY_RETURN_THRESHOLD = 0.50
+
+
+def _as_date(value: object, field: str) -> date:
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value)
+        except ValueError as exc:
+            raise ValueError(f"{field} must be an ISO date") from exc
+    raise ValueError(f"{field} must be a date or ISO date string")
+
+
+def _cash_cents(amount: float) -> int:
+    return int(round(amount * 100))
+
+
+def _cash_delta_cents(amount: float) -> int:
+    return _cash_cents(amount)
+
+
+def _is_member_at(
+    ticker: str,
+    day: str,
+    events_by_ticker: dict[str, list[tuple[str, int]]],
+) -> bool:
+    current = False
+    for effective_date, member in events_by_ticker.get(ticker, []):
+        if effective_date > day:
+            break
+        current = bool(member)
+    return current
+
+
+def _identity_events(data: dict[str, Any], sessions: tuple[str, ...]) -> dict[str, set[str]]:
+    session_set = set(sessions)
+    cutoff_value = data.get("metadata", {}).get("data_cutoff")
+    cutoff = str(cutoff_value or sessions[-1])
+    result: dict[str, set[str]] = {}
+    for row in data.get("identity_map", []):
+        admitted_end = row.get("admitted_end")
+        if admitted_end and admitted_end < cutoff:
+            event_index = next(
+                (index for index, day in enumerate(sessions) if day > admitted_end),
+                None,
+            )
+            ticker = row.get("provider_symbol") or row.get("canonical_ticker")
+            if event_index is not None and ticker:
+                result.setdefault(sessions[event_index], set()).add(ticker)
+
+        predecessor = (row.get("warmup_predecessor") or "").strip()
+        admitted_start = row.get("admitted_start")
+        if predecessor and admitted_start in session_set:
+            result.setdefault(str(admitted_start), set()).add(predecessor)
+    return result
+
+
+def _scenario_dict(scenario: FrictionScenario) -> dict[str, object]:
+    return {
+        "scenario_id": scenario.scenario_id,
+        "half_spread_bps": scenario.half_spread_bps,
+        "market_impact_bps": scenario.market_impact_bps,
+        "commission_bps": scenario.commission_bps,
+    }
+
+
+def _signal_candidates(
+    *,
+    data: dict[str, Any],
+    policy: PolicySpec,
+    day_index: int,
+    sessions: tuple[str, ...],
+    rows_by_ticker: dict[str, dict[str, dict[str, Any]]],
+    events_by_ticker: dict[str, list[tuple[str, int]]],
+    held_tickers: set[str],
+    regime_on: bool,
+) -> list[dict[str, object]]:
+    if not regime_on or day_index < 199:
+        return []
+    day = sessions[day_index]
+    non_tradable = set(data.get("metadata", {}).get("non_tradable_reference_symbols", ("IWM", "QQQ", "SPY")))
+    candidates: list[dict[str, object]] = []
+    for ticker, ticker_rows in rows_by_ticker.items():
+        if ticker in non_tradable or ticker in held_tickers or not _is_member_at(ticker, day, events_by_ticker):
+            continue
+        eligible_days = sessions[day_index - 199 : day_index + 1]
+        eligibility_rows = [ticker_rows.get(session) for session in eligible_days]
+        if any(
+            row is None or not row["bar_valid"] or row["volume"] <= 0
+            for row in eligibility_rows
+        ):
+            continue
+
+        current = ticker_rows.get(day)
+        prior_breakout = [ticker_rows.get(session) for session in sessions[day_index - policy.breakout_sessions : day_index]]
+        prior_volume = [ticker_rows.get(session) for session in sessions[day_index - policy.breakout_sessions : day_index]]
+        if current is None or any(row is None for row in prior_breakout):
+            continue
+        if current["close"] <= max(row["high"] for row in prior_breakout if row is not None):
+            continue
+        mean_volume = sum(row["volume"] for row in prior_volume if row is not None) / policy.breakout_sessions
+        if current["volume"] < policy.volume_multiplier * mean_volume:
+            continue
+        rank_reference = ticker_rows.get(sessions[day_index - 63])
+        if rank_reference is None or rank_reference["close"] <= 0:
+            continue
+        return_63 = current["close"] / rank_reference["close"] - 1.0
+        candidates.append({"ticker": ticker, "return_63": return_63, "signal_date": day})
+    candidates.sort(key=lambda candidate: (-float(candidate["return_63"]), str(candidate["ticker"])))
+    return candidates
+
+
+def _metrics_for_result(
+    *,
+    initial_equity: float,
+    final_equity: float,
+    elapsed_days: int,
+    daily_equity: list[dict[str, object]],
+    closed_trades: list[dict[str, object]],
+    open_positions: list[dict[str, object]],
+    friction_costs: dict[str, float],
+    turnover: float,
+) -> dict[str, object]:
+    equity_path = [initial_equity, *[float(item["equity"]) for item in daily_equity]]
+    running_peak = initial_equity
+    drawdowns = []
+    for equity in equity_path:
+        running_peak = max(running_peak, equity)
+        drawdowns.append(0.0 if running_peak <= 0 else 1.0 - equity / running_peak)
+    realized_pnl = sum(float(trade["pnl"]) for trade in closed_trades)
+    unrealized_pnl = sum(float(position["unrealized_pnl"]) for position in open_positions)
+    exposures = [float(item["exposure"]) for item in daily_equity]
+    cagr = None if elapsed_days <= 0 else (final_equity / initial_equity) ** (365.25 / elapsed_days) - 1.0
+    return {
+        "initial_equity": initial_equity,
+        "final_equity": final_equity,
+        "total_return": final_equity / initial_equity - 1.0,
+        "cagr": cagr,
+        "max_drawdown": max(drawdowns),
+        "closed_trade_count": len(closed_trades),
+        "win_rate": (
+            None
+            if not closed_trades
+            else sum(1 for trade in closed_trades if float(trade["pnl"]) > 0) / len(closed_trades)
+        ),
+        "realized_pnl": realized_pnl,
+        "unrealized_pnl": unrealized_pnl,
+        "mean_exposure": None if not exposures else sum(exposures) / len(exposures),
+        "turnover": turnover / initial_equity,
+        "friction_costs": friction_costs,
+        "open_positions": open_positions,
+        "closed_trades": closed_trades,
+        "return_convention": "unrealized-inclusive price return",
+    }
+
+
+def _buy_hold_benchmark(
+    *,
+    spy_bars: dict[str, dict[str, Any]],
+    panel_sessions: tuple[str, ...],
+    scenario: FrictionScenario,
+) -> dict[str, object]:
+    """Buy SPY at the first panel open and mark the same shares at each close."""
+    first_bar = spy_bars[panel_sessions[0]]
+    final_bar = spy_bars[panel_sessions[-1]]
+    cash_cents = _cash_cents(INITIAL_EQUITY_USD)
+    target_cents = cash_cents
+    while target_cents > 0:
+        adverse_rate = (scenario.half_spread_bps + scenario.market_impact_bps) / 10_000.0
+        quantity = (target_cents / 100.0) / (float(first_bar["open"]) * (1.0 + adverse_rate))
+        fill = apply_friction(
+            side="BUY",
+            reference_price=float(first_bar["open"]),
+            quantity=quantity,
+            scenario=scenario,
+        )
+        buy_cost_cents = -_cash_delta_cents(fill.cash_delta)
+        if 0 < buy_cost_cents <= cash_cents:
+            break
+        target_cents -= 1
+    else:  # pragma: no cover - impossible for a positive valid SPY price
+        raise ValueError("unable to size the SPY buy-and-hold reference")
+
+    cash_cents -= buy_cost_cents
+    daily_equity = []
+    for day in panel_sessions:
+        mark_value = quantity * float(spy_bars[day]["close"])
+        equity = cash_cents / 100.0 + mark_value
+        daily_equity.append({"date": day, "equity": equity, "invested_value": mark_value})
+    final_equity = float(daily_equity[-1]["equity"])
+    path = [INITIAL_EQUITY_USD, *[float(row["equity"]) for row in daily_equity]]
+    peak = INITIAL_EQUITY_USD
+    drawdown = 0.0
+    for equity in path:
+        peak = max(peak, equity)
+        drawdown = max(drawdown, 0.0 if peak <= 0 else 1.0 - equity / peak)
+    return {
+        "initial_equity": INITIAL_EQUITY_USD,
+        "final_equity": final_equity,
+        "total_return": final_equity / INITIAL_EQUITY_USD - 1.0,
+        "max_drawdown": drawdown,
+        "mean_exposure": sum(
+            float(row["invested_value"]) / float(row["equity"]) for row in daily_equity
+        ) / len(daily_equity),
+        "turnover": fill.gross_value / INITIAL_EQUITY_USD,
+        "friction_costs": {
+            "spread_usd": fill.spread_cost_usd,
+            "market_impact_usd": fill.market_impact_cost_usd,
+            "commission_usd": fill.commission_usd,
+        },
+        "quantity": quantity,
+        "entry_date": panel_sessions[0],
+        "entry_reference_price": float(first_bar["open"]),
+        "final_close": float(final_bar["close"]),
+        "return_convention": "unrealized-inclusive price return",
+    }
+
+
+def evaluate_policy(
+    data: dict[str, Any],
+    policy: PolicySpec,
+    *,
+    start: date | str,
+    end: date | str,
+    friction_scenario: FrictionScenario = BASE_COST_SCENARIO,
+) -> dict[str, Any]:
+    """Run the fixed causal strategy over one panel under one cost scenario."""
+    if not isinstance(policy, PolicySpec):
+        raise ValueError("policy must be a PolicySpec")
+    if not isinstance(friction_scenario, FrictionScenario):
+        raise ValueError("friction_scenario must be a FrictionScenario")
+
+    bars = data.get("bars")
+    membership = data.get("membership")
+    if not isinstance(bars, pd.DataFrame) or not isinstance(membership, pd.DataFrame):
+        raise ValueError("research data must include price and membership frames")
+    sessions = tuple(str(value) for value in data.get("sessions", ()))
+    if not sessions:
+        raise ValueError("research data must include SPY sessions")
+    start_date = _as_date(start, "start").isoformat()
+    end_date = _as_date(end, "end").isoformat()
+    if end_date < start_date:
+        raise ValueError("end must be on or after start")
+    session_index = {day: index for index, day in enumerate(sessions)}
+    if start_date not in session_index or end_date not in session_index:
+        raise ValueError("both requested panel boundaries must be SPY sessions")
+    first_index, final_index = session_index[start_date], session_index[end_date]
+    panel_sessions = sessions[first_index : final_index + 1]
+    if not panel_sessions:
+        raise ValueError("evaluation panel contains no SPY sessions")
+
+    if bars.duplicated(["date", "ticker"]).any():
+        raise ValueError("duplicate price key detected")
+    rows_by_ticker: dict[str, dict[str, dict[str, Any]]] = {}
+    for raw in bars.to_dict(orient="records"):
+        ticker = str(raw["ticker"])
+        day = str(raw["date"])
+        try:
+            fields = {name: float(raw[name]) for name in ("open", "high", "low", "close", "volume")}
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("price frame has an invalid OHLCV schema") from exc
+        structurally_valid = bool(raw.get("bar_valid", True)) and all(math.isfinite(value) for value in fields.values())
+        structurally_valid = structurally_valid and all(fields[name] > 0 for name in ("open", "high", "low", "close"))
+        structurally_valid = structurally_valid and fields["volume"] >= 0
+        structurally_valid = structurally_valid and fields["high"] >= max(fields["open"], fields["low"], fields["close"])
+        structurally_valid = structurally_valid and fields["low"] <= min(fields["open"], fields["high"], fields["close"])
+        row = {**fields, "bar_valid": structurally_valid}
+        rows_by_ticker.setdefault(ticker, {})[day] = row
+
+    events_by_ticker: dict[str, list[tuple[str, int]]] = {}
+    for row in membership.to_dict(orient="records"):
+        ticker = str(row["ticker"])
+        events_by_ticker.setdefault(ticker, []).append((str(row["effective_date"]), int(row["member"])))
+    for values in events_by_ticker.values():
+        values.sort()
+    identity_events = _identity_events(data, sessions)
+
+    spy_rows = rows_by_ticker.get("SPY", {})
+    open_positions: dict[str, dict[str, Any]] = {}
+    cash_cents = _cash_cents(INITIAL_EQUITY_USD)
+    previous_close_equity = INITIAL_EQUITY_USD
+    pending_exits: dict[str, str] = {}
+    pending_entries: list[dict[str, object]] = []
+    first_signal_index = first_index - 1
+    if first_signal_index >= 0:
+        first_spy = spy_rows.get(sessions[first_signal_index])
+        if first_spy is not None and first_spy["bar_valid"] and first_signal_index >= 199:
+            spy_window = [spy_rows.get(day) for day in sessions[first_signal_index - 199 : first_signal_index + 1]]
+            regime = all(row is not None and row["bar_valid"] for row in spy_window) and (
+                first_spy["close"] > sum(row["close"] for row in spy_window if row is not None) / 200
+            )
+            if regime:
+                pending_entries = _signal_candidates(
+                    data=data,
+                    policy=policy,
+                    day_index=first_signal_index,
+                    sessions=sessions,
+                    rows_by_ticker=rows_by_ticker,
+                    events_by_ticker=events_by_ticker,
+                    held_tickers=set(),
+                    regime_on=True,
+                )[:MAX_HOLDINGS]
+
+    fills: list[dict[str, object]] = []
+    daily_equity: list[dict[str, object]] = []
+    closed_trades: list[dict[str, object]] = []
+    skipped_entries: list[dict[str, object]] = []
+    discontinuities: list[dict[str, object]] = []
+    friction_costs = {"spread_usd": 0.0, "market_impact_usd": 0.0, "commission_usd": 0.0}
+    turnover = 0.0
+    last_valuation: dict[str, Any] = {
+        "date": None,
+        "equity": INITIAL_EQUITY_USD,
+        "cash": INITIAL_EQUITY_USD,
+        "positions": [],
+    }
+
+    def position_snapshot() -> list[dict[str, object]]:
+        result = []
+        for ticker, position in sorted(open_positions.items()):
+            mark = float(position["last_mark"])
+            market_value = float(position["quantity"]) * mark
+            result.append(
+                {
+                    "ticker": ticker,
+                    "quantity": float(position["quantity"]),
+                    "entry_date": str(position["entry_date"]),
+                    "entry_cash_cost": int(position["entry_cash_cost_cents"]) / 100.0,
+                    "last_mark": mark,
+                    "market_value": market_value,
+                    "unrealized_pnl": market_value - int(position["entry_cash_cost_cents"]) / 100.0,
+                }
+            )
+        return result
+
+    def result_base() -> dict[str, Any]:
+        return {
+            "policy": {
+                "breakout_sessions": policy.breakout_sessions,
+                "volume_multiplier": float(policy.volume_multiplier),
+                "exit_sessions": policy.exit_sessions,
+            },
+            "scenario": _scenario_dict(friction_scenario),
+            "start": start_date,
+            "end": end_date,
+            "fills": fills,
+            "daily_equity": daily_equity,
+            "skipped_entries": skipped_entries,
+            "benchmark": None,
+            "coverage_warnings": {
+                **data.get("coverage_warnings", {}),
+                "post_entry_discontinuities": discontinuities,
+            },
+            "input_hashes": dict(data.get("input_hashes", {})),
+        }
+
+    def incomplete(
+        day: str,
+        reason: str,
+        observation: dict[str, object],
+    ) -> dict[str, Any]:
+        base = result_base()
+        base.update(
+            {
+                "status": "incomplete",
+                "incomplete_date": day,
+                "incomplete_reason": reason,
+                "missing_observation": observation,
+                "metrics": None,
+                "last_valuation_date": last_valuation["date"],
+                "last_valuation": last_valuation,
+                "open_positions": position_snapshot(),
+                "pending_intents": {
+                    "exits": [{"ticker": ticker, "reason": why} for ticker, why in sorted(pending_exits.items())],
+                    "entries": list(pending_entries),
+                },
+            }
+        )
+        return base
+
+    def record_fill(ticker: str, day: str, fill: Any) -> None:
+        nonlocal turnover
+        fills.append(
+            {
+                "date": day,
+                "ticker": ticker,
+                "side": fill.side,
+                "reference_price": fill.reference_price,
+                "execution_price": fill.execution_price,
+                "quantity": fill.quantity,
+                "gross_value": fill.gross_value,
+                "cash_delta": fill.cash_delta,
+                "spread_cost_usd": fill.spread_cost_usd,
+                "market_impact_cost_usd": fill.market_impact_cost_usd,
+                "commission_usd": fill.commission_usd,
+            }
+        )
+        turnover += fill.gross_value
+        friction_costs["spread_usd"] += fill.spread_cost_usd
+        friction_costs["market_impact_usd"] += fill.market_impact_cost_usd
+        friction_costs["commission_usd"] += fill.commission_usd
+
+    for day_index in range(first_index, final_index + 1):
+        day = sessions[day_index]
+        spy_bar = spy_rows.get(day)
+        if spy_bar is None or not spy_bar["bar_valid"]:
+            return incomplete(day, "missing_or_invalid_spy_bar", {"kind": "spy_bar", "date": day})
+
+        # A held-data or identity discontinuity stops before this session's open.
+        for ticker in sorted(open_positions):
+            if ticker in identity_events.get(day, set()):
+                return incomplete(
+                    day,
+                    "held_identity_event",
+                    {"kind": "identity_event", "ticker": ticker, "date": day},
+                )
+            held_bar = rows_by_ticker.get(ticker, {}).get(day)
+            if held_bar is None or not held_bar["bar_valid"]:
+                return incomplete(
+                    day,
+                    "missing_or_invalid_held_symbol_bar",
+                    {"kind": "held_symbol_bar", "ticker": ticker, "date": day},
+                )
+
+        exited_today: set[str] = set()
+        for ticker, reason in list(pending_exits.items()):
+            position = open_positions.get(ticker)
+            if position is None:
+                continue
+            bar = rows_by_ticker[ticker][day]
+            fill = apply_friction(
+                side="SELL",
+                reference_price=bar["open"],
+                quantity=float(position["quantity"]),
+                scenario=friction_scenario,
+            )
+            delta_cents = _cash_delta_cents(fill.cash_delta)
+            cash_cents += delta_cents
+            record_fill(ticker, day, fill)
+            trade_pnl = (int(position["buy_cash_delta_cents"]) + delta_cents) / 100.0
+            closed_trades.append(
+                {
+                    "ticker": ticker,
+                    "entry_date": position["entry_date"],
+                    "exit_date": day,
+                    "exit_reason": reason,
+                    "pnl": trade_pnl,
+                }
+            )
+            exited_today.add(ticker)
+            del open_positions[ticker]
+        pending_exits.clear()
+
+        for candidate in pending_entries:
+            ticker = str(candidate["ticker"])
+            why: str | None = None
+            bar = rows_by_ticker.get(ticker, {}).get(day)
+            if ticker in identity_events.get(day, set()):
+                why = "identity_event"
+            elif ticker in exited_today:
+                why = "exited_at_same_open"
+            elif ticker in open_positions:
+                why = "already_held"
+            elif not _is_member_at(ticker, day, events_by_ticker):
+                why = "not_member_at_execution"
+            elif bar is None or not bar["bar_valid"] or bar["volume"] <= 0:
+                why = "invalid_or_zero_volume_execution_bar"
+            elif len(open_positions) >= MAX_HOLDINGS:
+                why = "position_limit"
+            elif cash_cents <= 0:
+                why = "no_cash"
+            if why is not None:
+                skipped_entries.append({"date": day, "ticker": ticker, "reason": why})
+                continue
+
+            target_cents = min(
+                max(0, int(math.floor(previous_close_equity * POSITION_FRACTION * 100.0))),
+                cash_cents,
+            )
+            while target_cents > 0:
+                total_rate = (friction_scenario.half_spread_bps + friction_scenario.market_impact_bps) / 10_000.0
+                adverse_price = float(bar["open"]) * (1.0 + total_rate)
+                quantity = (target_cents / 100.0) / adverse_price
+                fill = apply_friction(
+                    side="BUY",
+                    reference_price=bar["open"],
+                    quantity=quantity,
+                    scenario=friction_scenario,
+                )
+                buy_cost_cents = -_cash_delta_cents(fill.cash_delta)
+                if 0 < buy_cost_cents <= cash_cents:
+                    break
+                target_cents -= 1
+            else:
+                skipped_entries.append({"date": day, "ticker": ticker, "reason": "no_cash"})
+                continue
+
+            cash_cents -= buy_cost_cents
+            record_fill(ticker, day, fill)
+            open_positions[ticker] = {
+                "quantity": fill.quantity,
+                "entry_date": day,
+                "entry_cash_cost_cents": buy_cost_cents,
+                "buy_cash_delta_cents": -buy_cost_cents,
+                "last_mark": float(bar["open"]),
+            }
+
+        pending_entries = []
+        invested_value = 0.0
+        for ticker, position in open_positions.items():
+            bar = rows_by_ticker[ticker][day]
+            previous_mark = float(position["last_mark"])
+            close_value = float(bar["close"])
+            day_return = close_value / previous_mark - 1.0 if previous_mark > 0 else 0.0
+            if day != position["entry_date"] and abs(day_return) >= DISCONTINUITY_RETURN_THRESHOLD:
+                discontinuities.append(
+                    {"date": day, "ticker": ticker, "close_return": day_return, "threshold": DISCONTINUITY_RETURN_THRESHOLD}
+                )
+            position["last_mark"] = close_value
+            invested_value += float(position["quantity"]) * close_value
+
+        cash = cash_cents / 100.0
+        equity = cash + invested_value
+        if not math.isfinite(equity) or equity <= 0:
+            return incomplete(day, "invalid_equity", {"kind": "portfolio_equity", "date": day})
+        exposure = invested_value / equity
+        daily_equity.append(
+            {"date": day, "equity": equity, "invested_value": invested_value, "exposure": exposure}
+        )
+        last_valuation = {
+            "date": day,
+            "equity": equity,
+            "cash": cash,
+            "positions": position_snapshot(),
+        }
+        previous_close_equity = equity
+
+        if day_index == final_index:
+            continue
+        regime_days = sessions[max(0, day_index - 199) : day_index + 1]
+        if len(regime_days) < 200:
+            regime_on = False
+        else:
+            regime_bars = [spy_rows.get(session) for session in regime_days]
+            if any(bar is None or not bar["bar_valid"] for bar in regime_bars):
+                return incomplete(day, "missing_or_invalid_spy_lookback", {"kind": "spy_lookback", "date": day})
+            regime_on = spy_bar["close"] > sum(bar["close"] for bar in regime_bars if bar is not None) / 200
+
+        for ticker in sorted(open_positions):
+            ticker_rows = rows_by_ticker[ticker]
+            if not _is_member_at(ticker, day, events_by_ticker):
+                pending_exits[ticker] = "membership_removed"
+                continue
+            if not regime_on:
+                pending_exits[ticker] = "market_regime_off"
+                continue
+            if day_index >= policy.exit_sessions:
+                prior_lows = [
+                    ticker_rows.get(session)
+                    for session in sessions[day_index - policy.exit_sessions : day_index]
+                ]
+                if all(row is not None and row["bar_valid"] for row in prior_lows):
+                    if ticker_rows[day]["close"] < min(row["low"] for row in prior_lows if row is not None):
+                        pending_exits[ticker] = "prior_low_break"
+
+        # Freeze only the slots available at this close. If a selected entry
+        # cannot execute at the next open, do not promote a lower-ranked name.
+        entry_slots = max(0, min(MAX_HOLDINGS, MAX_HOLDINGS - len(open_positions) + len(pending_exits)))
+        pending_entries = _signal_candidates(
+            data=data,
+            policy=policy,
+            day_index=day_index,
+            sessions=sessions,
+            rows_by_ticker=rows_by_ticker,
+            events_by_ticker=events_by_ticker,
+            held_tickers=set(open_positions),
+            regime_on=regime_on,
+        )[:entry_slots]
+
+    final_equity = float(last_valuation["equity"])
+    positions = position_snapshot()
+    metrics = _metrics_for_result(
+        initial_equity=INITIAL_EQUITY_USD,
+        final_equity=final_equity,
+        elapsed_days=(date.fromisoformat(end_date) - date.fromisoformat(start_date)).days,
+        daily_equity=daily_equity,
+        closed_trades=closed_trades,
+        open_positions=positions,
+        friction_costs=friction_costs,
+        turnover=turnover,
+    )
+    benchmark = _buy_hold_benchmark(
+        spy_bars=spy_rows,
+        panel_sessions=panel_sessions,
+        scenario=friction_scenario,
+    )
+    result = result_base()
+    result.update(
+        {
+            "status": "complete",
+            "incomplete_date": None,
+            "incomplete_reason": None,
+            "metrics": metrics,
+            "benchmark": benchmark,
+            "last_valuation_date": last_valuation["date"],
+            "last_valuation": last_valuation,
+            "open_positions": positions,
+            "pending_intents": {"exits": [], "entries": []},
+        }
+    )
+    return result
+
+
+def research_utility(
+    reference: dict[str, dict[str, Any]],
+    candidate: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Compare base/stress candidate receipts with P0 under the frozen utility.
+
+    Each argument maps the scenario ids ``base`` and ``stress`` to the complete
+    result returned by :func:`evaluate_policy`.
+    """
+    required_scenarios = (BASE_COST_SCENARIO.scenario_id, STRESS_COST_SCENARIO.scenario_id)
+    for label, results in (("reference", reference), ("candidate", candidate)):
+        if not isinstance(results, dict) or set(results) != set(required_scenarios):
+            raise ValueError(f"{label} must contain exactly base and stress receipts")
+
+    scenario_comparisons: dict[str, dict[str, Any]] = {}
+    incomplete: list[str] = []
+    for scenario_id in required_scenarios:
+        parent = reference[scenario_id]
+        proposed = candidate[scenario_id]
+        parent_metrics = parent.get("metrics") if isinstance(parent, dict) else None
+        proposed_metrics = proposed.get("metrics") if isinstance(proposed, dict) else None
+        if (
+            parent.get("status") != "complete"
+            or proposed.get("status") != "complete"
+            or not isinstance(parent_metrics, dict)
+            or not isinstance(proposed_metrics, dict)
+            or parent_metrics.get("cagr") is None
+            or proposed_metrics.get("cagr") is None
+            or parent_metrics.get("max_drawdown") is None
+            or proposed_metrics.get("max_drawdown") is None
+        ):
+            incomplete.append(scenario_id)
+            scenario_comparisons[scenario_id] = {"comparable": False, "cagr_gain": None}
+            continue
+        scenario_comparisons[scenario_id] = {
+            "comparable": True,
+            "reference_cagr": float(parent_metrics["cagr"]),
+            "candidate_cagr": float(proposed_metrics["cagr"]),
+            "cagr_gain": float(proposed_metrics["cagr"]) - float(parent_metrics["cagr"]),
+            "reference_max_drawdown": float(parent_metrics["max_drawdown"]),
+            "candidate_max_drawdown": float(proposed_metrics["max_drawdown"]),
+            "candidate_closed_trade_count": int(proposed_metrics.get("closed_trade_count", 0)),
+        }
+
+    if incomplete:
+        return {
+            "comparable": False,
+            "utility": None,
+            "reason": "incomplete_full_period_receipt",
+            "incomplete_scenarios": incomplete,
+            "scenarios": scenario_comparisons,
+        }
+
+    gains = [float(scenario_comparisons[key]["cagr_gain"]) for key in required_scenarios]
+    active = all(
+        int(scenario_comparisons[key]["candidate_closed_trade_count"]) >= 1
+        for key in required_scenarios
+    )
+    drawdown_guard = all(
+        float(scenario_comparisons[key]["candidate_max_drawdown"])
+        <= float(scenario_comparisons[key]["reference_max_drawdown"]) + 1e-12
+        for key in required_scenarios
+    )
+    utility = max(0.0, min(gains)) if active and drawdown_guard else 0.0
+    reasons = []
+    if not active:
+        reasons.append("candidate_has_no_closed_trade_in_a_cost_scenario")
+    if not drawdown_guard:
+        reasons.append("candidate_exceeds_reference_drawdown")
+    return {
+        "comparable": True,
+        "utility": utility,
+        "reason": "eligible" if not reasons else ";".join(reasons),
+        "activity_guard_passed": active,
+        "drawdown_guard_passed": drawdown_guard,
+        "scenarios": scenario_comparisons,
+    }
+
+
+def aggregate_research_score(proposal_utilities: list[dict[str, Any]]) -> dict[str, Any]:
+    """Average exactly two proposal utilities; never turn null into zero."""
+    if not isinstance(proposal_utilities, list) or len(proposal_utilities) != 2:
+        raise ValueError("ResearchScore requires exactly two proposal utilities")
+    if any(not isinstance(item, dict) for item in proposal_utilities):
+        raise ValueError("proposal utilities must be objects")
+    if any(not item.get("comparable") or item.get("utility") is None for item in proposal_utilities):
+        return {
+            "comparable": False,
+            "research_score": None,
+            "denominator": 2,
+            "proposal_utilities": [item.get("utility") for item in proposal_utilities],
+        }
+    utilities = [float(item["utility"]) for item in proposal_utilities]
+    if not all(math.isfinite(value) and value >= 0 for value in utilities):
+        raise ValueError("proposal utility must be finite and non-negative")
+    return {
+        "comparable": True,
+        "research_score": sum(utilities) / 2.0,
+        "denominator": 2,
+        "proposal_utilities": utilities,
+    }
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _verify_expected_hash(expected: object, actual: str, label: str) -> None:
+    if expected is not None and (not isinstance(expected, str) or expected.lower() != actual):
+        raise ValueError(f"{label} hash does not match the saved bundle metadata")
+
+
+def _bar_validity(bars: pd.DataFrame) -> pd.Series:
+    numeric = bars[["open", "high", "low", "close", "volume"]].apply(
+        pd.to_numeric, errors="coerce"
+    )
+    finite = pd.Series(
+        np.isfinite(numeric.to_numpy(dtype="float64", na_value=np.nan)).all(axis=1),
+        index=bars.index,
+    )
+    positive_prices = (numeric[["open", "high", "low", "close"]] > 0).all(axis=1)
+    nonnegative_volume = numeric["volume"] >= 0
+    geometry = (
+        (numeric["high"] >= numeric[["open", "low", "close"]].max(axis=1))
+        & (numeric["low"] <= numeric[["open", "high", "close"]].min(axis=1))
+    )
+    return finite & positive_prices & nonnegative_volume & geometry
+
+
+def load_existing_data(data_root: Path) -> dict[str, Any]:
+    """Load only saved price, membership and identity data without writes."""
+    root = Path(data_root).expanduser().resolve(strict=True)
+    paths = {name: root / name for name in INPUT_FILES}
+    missing = [name for name, path in paths.items() if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(f"missing saved research input(s): {', '.join(missing)}")
+
+    input_hashes = {name: _sha256(path) for name, path in paths.items()}
+    with paths["bundle_manifest.json"].open("r", encoding="utf-8") as source:
+        manifest = json.load(source)
+    with paths["prices_provenance.json"].open("r", encoding="utf-8") as source:
+        provenance = json.load(source)
+    if not isinstance(manifest, dict) or not isinstance(provenance, dict):
+        raise ValueError("saved manifest and provenance must be JSON objects")
+
+    expected_bundle_hash = manifest.get("bundle_sha256")
+    if (
+        not isinstance(expected_bundle_hash, str)
+        or re.fullmatch(r"[0-9a-fA-F]{64}", expected_bundle_hash) is None
+    ):
+        raise ValueError("saved manifest must include a valid bundle_sha256 digest")
+    _verify_expected_hash(expected_bundle_hash, input_hashes["pit_bundle.sqlite3"], "database")
+    raw_metadata: dict[str, str] = {}
+    database_uri = f"{paths['pit_bundle.sqlite3'].as_uri()}?mode=ro"
+    connection = sqlite3.connect(database_uri, uri=True)
+    try:
+        connection.execute("PRAGMA query_only=ON")
+        prices = pd.read_sql_query(
+            "SELECT trade_date AS date, ticker, open, high, low, close, volume "
+            "FROM price ORDER BY trade_date, ticker",
+            connection,
+        )
+        membership = pd.read_sql_query(
+            "SELECT effective_date, ticker, member FROM membership "
+            "ORDER BY effective_date, ticker",
+            connection,
+        )
+        raw_metadata = dict(
+            connection.execute("SELECT key, value FROM dataset_metadata").fetchall()
+        )
+    finally:
+        connection.close()
+
+    if prices.duplicated(["date", "ticker"]).any():
+        raise ValueError("duplicate price key detected")
+    if membership.duplicated(["effective_date", "ticker"]).any():
+        raise ValueError("duplicate membership key detected")
+    for column in ("date", "ticker"):
+        if prices[column].isna().any():
+            raise ValueError(f"price {column} contains a missing key")
+    if membership[["effective_date", "ticker", "member"]].isna().any().any():
+        raise ValueError("membership contains a missing key or value")
+    if not membership["member"].isin((0, 1)).all():
+        raise ValueError("membership member values must be 0 or 1")
+
+    prices["bar_valid"] = _bar_validity(prices)
+    for column in ("open", "high", "low", "close", "volume"):
+        prices[column] = pd.to_numeric(prices[column], errors="coerce")
+
+    with paths["pit_price_identity_map.csv"].open(
+        "r", encoding="utf-8-sig", newline=""
+    ) as source:
+        reader = csv.DictReader(source)
+        if tuple(reader.fieldnames or ()) != IDENTITY_COLUMNS:
+            raise ValueError("price identity map has an unexpected header")
+        identity_map = list(reader)
+
+    expected_provenance = raw_metadata.get("prices_provenance_sha256")
+    expected_identity = raw_metadata.get("price_identity_map_sha256")
+    manifest_metadata = manifest.get("metadata", {})
+    if isinstance(manifest_metadata, dict):
+        expected_provenance = manifest_metadata.get("prices_provenance_sha256", expected_provenance)
+        expected_identity = manifest_metadata.get("price_identity_map_sha256", expected_identity)
+    _verify_expected_hash(expected_provenance, input_hashes["prices_provenance.json"], "provenance")
+    _verify_expected_hash(expected_identity, input_hashes["pit_price_identity_map.csv"], "identity map")
+
+    reference_symbols = manifest.get("non_tradable_reference_symbols", ["IWM", "QQQ", "SPY"])
+    if not isinstance(reference_symbols, list) or "SPY" not in reference_symbols:
+        raise ValueError("saved manifest must identify SPY as a reference symbol")
+    sessions = tuple(sorted(prices.loc[prices["ticker"] == "SPY", "date"].unique()))
+    if not sessions:
+        raise ValueError("saved price bundle contains no SPY sessions")
+
+    metadata = {key: value for key, value in raw_metadata.items() if key in _EXPOSED_METADATA_KEYS}
+    metadata.setdefault("data_cutoff", manifest.get("data_cutoff"))
+    metadata["non_tradable_reference_symbols"] = tuple(reference_symbols)
+    coverage_warnings = {
+        "invalid_ohlcv_rows": int((~prices["bar_valid"]).sum()),
+        "zero_volume_rows": int((prices["volume"] == 0).sum()),
+    }
+    return {
+        "bars": prices,
+        "membership": membership,
+        "identity_map": identity_map,
+        "sessions": sessions,
+        "input_hashes": input_hashes,
+        "metadata": metadata,
+        "provenance": {
+            key: provenance.get(key)
+            for key in ("alpaca_feed", "alpaca_adjustment", "price_row_count")
+            if key in provenance
+        },
+        "coverage_warnings": coverage_warnings,
+    }

@@ -1,0 +1,435 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+import core.price_volume_agents as agents
+from core.price_volume_research import PolicySpec
+
+
+def _usage(input_tokens: int = 100, output_tokens: int = 25) -> dict[str, int]:
+    return {
+        "input_tokens": input_tokens,
+        "cached_input_tokens": 20,
+        "output_tokens": output_tokens,
+    }
+
+
+def _proposal(request: dict, *, parent_hash: str | None = None, parent_policy: PolicySpec | None = None) -> dict:
+    parent = parent_policy or PolicySpec()
+    choices = {
+        "breakout_sessions": [10, 20, 30, 40, 50, 60],
+        "volume_multiplier": [1, 1.25, 1.5, 1.75, 2],
+        "exit_sessions": [5, 10, 20],
+    }
+    current = agents.policy_primitive(parent)
+    key = next(name for name, values in choices.items() if any(value != current[name] for value in values))
+    value = next(value for value in choices[key] if value != current[key])
+    return {
+        "parent_policy_hash": parent_hash or agents.policy_hash(parent),
+        "context_sha256": request["context_sha256"],
+        "changes": {key: value},
+        "evidence_ids": request["evidence_ids"][:1],
+        "prediction": "The permitted change will improve measured utility.",
+    }
+
+
+def _scripted_worker(agent: dict, request: dict, *, runtime: dict, worker_dir: Path) -> dict:
+    if request["phase"] == "self_revision":
+        marker = f"revision-{request['generation']}"
+        response = {
+            "instruction": f"{agent['instruction']}\n{marker}",
+            "research_notes": f"Notes {marker}; evidence {request['evidence_ids'][0]}",
+            "parent_agent_hash": agents.agent_hash(agent),
+            "evidence_ids": request["evidence_ids"][:1],
+            "rationale": f"Use the supplied development evidence in {marker}.",
+        }
+    else:
+        if request["phase"] == "sequential_research":
+            parent_hash = request["allowed_parent_policy_hashes"][-1]
+            if request["sequential_feedback"] is None or request["sequential_feedback"].get("policy") is None:
+                parent = PolicySpec()
+            else:
+                parent = PolicySpec(**request["sequential_feedback"]["policy"])
+            response = _proposal(request, parent_hash=parent_hash, parent_policy=parent)
+        else:
+            response = _proposal(request)
+    return {"status": "complete", "response": response, "usage": _usage()}
+
+
+def _fake_evaluation(_data, policy, *, start, end, friction_scenario):
+    returns = {
+        (20, 1.5, 10): 0.01,
+        (10, 1.5, 10): 0.02,
+        (20, 2.0, 10): 0.03,
+        (20, 1.5, 5): 0.04,
+        (20, 1.25, 10): 0.025,
+    }
+    key = (policy.breakout_sessions, float(policy.volume_multiplier), policy.exit_sessions)
+    cagr = returns.get(key, 0.005)
+    return {
+        "status": "complete",
+        "start": start,
+        "end": end,
+        "metrics": {
+            "initial_equity": 100_000.0,
+            "final_equity": 100_000.0 * (1 + cagr),
+            "total_return": cagr,
+            "cagr": cagr,
+            "max_drawdown": 0.1,
+            "closed_trade_count": 1,
+            "win_rate": 1.0,
+            "realized_pnl": 1_000.0,
+            "unrealized_pnl": 0.0,
+            "mean_exposure": 0.2,
+            "turnover": 0.5,
+            "friction_costs": {"spread_usd": 5.0, "market_impact_usd": 5.0, "commission_usd": 0.0},
+        },
+        "coverage_warnings": {},
+        "benchmark": {"total_return": 0.2},
+    }
+
+
+def _test_runtime(root: Path) -> dict:
+    counter = iter(range(1_000))
+
+    def worker_dir_factory() -> Path:
+        directory = root / f"worker-{next(counter)}"
+        directory.mkdir()
+        return directory
+
+    return {
+        "codex_executable": "injected-worker",
+        "source_root": str(Path(__file__).resolve().parents[1]),
+        "model": agents.MODEL_ID,
+        "reasoning_effort": agents.REASONING_EFFORT,
+        "worker_dir_factory": worker_dir_factory,
+        "cleanup_worker_dirs": True,
+    }
+
+
+def test_strategy_proposal_binds_policy_context_and_evidence():
+    context = {"context_sha256": "a" * 64, "evidence_ids": ["p0:base", "p0:stress"]}
+    response = {
+        "parent_policy_hash": agents.policy_hash(PolicySpec()),
+        "context_sha256": context["context_sha256"],
+        "changes": {"breakout_sessions": 30},
+        "evidence_ids": ["p0:base"],
+        "prediction": "The longer breakout will reduce false breaks.",
+    }
+
+    policy = agents.validate_strategy_proposal(response, context=context)
+
+    assert policy == PolicySpec(breakout_sessions=30)
+    response["changes"] = {"breakout_sessions": 30, "exit_sessions": 5}
+    with pytest.raises(agents.InvalidWorkerOutput, match="exactly one"):
+        agents.validate_strategy_proposal(response, context=context)
+    response["changes"] = {"breakout_sessions": 30}
+    response["evidence_ids"] = ["not-supplied"]
+    with pytest.raises(agents.InvalidWorkerOutput, match="evidence"):
+        agents.validate_strategy_proposal(response, context=context)
+
+
+def test_agent_revision_is_parent_bound_evidence_backed_and_bounded():
+    parent = dict(agents.BASELINE_AGENT)
+    response = {
+        "instruction": parent["instruction"] + " Apply the lesson.",
+        "research_notes": "A note from the measured development receipt.",
+        "parent_agent_hash": agents.agent_hash(parent),
+        "evidence_ids": ["dev:1"],
+        "rationale": "The cited development evidence supports the instruction change.",
+    }
+    revised = agents.validate_agent_revision(response, parent=parent, evidence_ids=frozenset({"dev:1"}))
+    assert revised["parent_agent_hash"] == agents.agent_hash(parent)
+    assert agents.agent_hash(revised) != agents.agent_hash(parent)
+    response["parent_agent_hash"] = "0" * 64
+    with pytest.raises(agents.InvalidWorkerOutput, match="parent"):
+        agents.validate_agent_revision(response, parent=parent, evidence_ids=frozenset({"dev:1"}))
+
+
+def test_codex_argv_is_pinned_ephemeral_read_only_and_tool_restricted(tmp_path):
+    schema = tmp_path / "response.schema.json"
+    argv = agents.build_codex_argv(executable="codex", worker_dir=tmp_path, schema_path=schema)
+
+    assert argv[:3] == ["codex", "exec", "--ephemeral"]
+    assert "--ignore-user-config" in argv
+    assert argv[argv.index("--sandbox") + 1] == "read-only"
+    assert argv[argv.index("--model") + 1] == agents.MODEL_ID
+    assert argv.count("--disable") == len(agents.DISABLED_FEATURES)
+    assert 'web_search="disabled"' in argv
+    with pytest.raises(ValueError, match="immutable"):
+        agents.build_codex_argv(
+            executable="codex", worker_dir=tmp_path, schema_path=schema, model="another-model"
+        )
+
+
+def test_jsonl_parser_distinguishes_metered_bad_json_and_tool_events():
+    events = b"\n".join(
+        (
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "{"}}).encode(),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "cached_input_tokens": 2, "output_tokens": 3}}).encode(),
+        )
+    )
+    parsed = agents._parse_worker_jsonl(events)
+    assert parsed["status"] == "malformed_response"
+    assert parsed["usage"] == {"input_tokens": 10, "cached_input_tokens": 2, "output_tokens": 3}
+
+    unexpected = b'{"type":"item.started","item":{"type":"shell_command"}}'
+    parsed_unexpected = agents._parse_worker_jsonl(unexpected)
+    assert parsed_unexpected["status"] == "unexpected_event"
+    assert parsed_unexpected["unexpected_events"] == ["item:shell_command"]
+
+    multiple_turns = b"\n".join(
+        (
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "cached_input_tokens": 2, "output_tokens": 3}}).encode(),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 5, "cached_input_tokens": 1, "output_tokens": 4}}).encode(),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "{}"}}).encode(),
+        )
+    )
+    assert agents._parse_worker_jsonl(multiple_turns)["usage"] == {
+        "input_tokens": 15, "cached_input_tokens": 3, "output_tokens": 7
+    }
+
+    zero_usage = b"\n".join(
+        (
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "{}"}}).encode(),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0}}).encode(),
+        )
+    )
+    assert agents._parse_worker_jsonl(zero_usage)["usage"] is None
+
+
+def test_dispatch_replay_does_not_repeat_settled_work_and_uncertain_intent_blocks(tmp_path):
+    journal = agents.CampaignJournal(tmp_path / "settled", create_identity={"test": 1})
+    calls = []
+    runtime = {"worker_dir_factory": lambda: tmp_path / "worker"}
+    (tmp_path / "worker").mkdir()
+    worker = lambda *args, **kwargs: calls.append(1) or {"status": "complete", "response": {}, "usage": _usage()}
+    request = {"phase": "research"}
+    first = agents._dispatch_once(
+        journal, call_id="call-1", agent=agents.BASELINE_AGENT, request=request,
+        runtime=runtime, worker=worker,
+    )
+    second = agents._dispatch_once(
+        journal, call_id="call-1", agent=agents.BASELINE_AGENT, request=request,
+        runtime=runtime, worker=worker,
+    )
+    assert first == second
+    assert len(calls) == 1
+
+    uncertain = agents.CampaignJournal(tmp_path / "uncertain", create_identity={"test": 2})
+    request_hash = hashlib.sha256(agents.canonical_json_bytes(request)).hexdigest()
+    uncertain.append("reserved", {"call_id": "lost", "request_sha256": request_hash})
+    uncertain.append(
+        "dispatch_intent",
+        {
+            "call_id": "lost",
+            "request_sha256": request_hash,
+            "request": request,
+            "agent": agents.BASELINE_AGENT,
+            "agent_hash": agents.agent_hash(agents.BASELINE_AGENT),
+            "model": agents.MODEL_ID,
+            "reasoning_effort": agents.REASONING_EFFORT,
+        },
+    )
+    with pytest.raises(agents.UncertainDispatch, match="never redispatch"):
+        agents._dispatch_once(
+            uncertain, call_id="lost", agent=agents.BASELINE_AGENT, request=request,
+            runtime=runtime, worker=worker,
+        )
+    assert len(calls) == 1
+
+
+def test_acceptance_requires_one_basis_point_complete_valid_and_token_bounded():
+    incumbent = {
+        "all_valid": True,
+        "all_comparable": True,
+        "research_score": {"research_score": 0.02},
+        "usage": {"input_tokens": 100, "output_tokens": 20, "cached_input_tokens": 10},
+    }
+    candidate = {
+        "all_valid": True,
+        "all_comparable": True,
+        "research_score": {"research_score": 0.0201},
+        "usage": {"input_tokens": 100, "output_tokens": 25, "cached_input_tokens": 15},
+    }
+    assert agents.decide_acceptance(incumbent, candidate)["decision"] == "accepted"
+    candidate["usage"]["output_tokens"] = 51
+    assert agents.decide_acceptance(incumbent, candidate)["reason"] == "selection_token_budget_exceeded"
+    candidate["usage"]["output_tokens"] = 20
+    candidate["research_score"]["research_score"] = 0.02009
+    assert agents.decide_acceptance(incumbent, candidate)["reason"] == "insufficient_selection_gain"
+    candidate["research_score"]["research_score"] = None
+    candidate["all_comparable"] = False
+    assert agents.decide_acceptance(incumbent, candidate)["reason"] == "incomplete_or_incomparable_selection"
+
+
+def test_scripted_campaign_runs_fixed_call_budget_with_real_synthetic_evaluator(
+    synthetic_research_bundle: Path, tmp_path: Path
+):
+    calls = []
+
+    def worker(agent, request, *, runtime, worker_dir):
+        calls.append((agents.agent_hash(agent), request))
+        return _scripted_worker(agent, request, runtime=runtime, worker_dir=worker_dir)
+
+    output = tmp_path / "campaign-real-evaluator"
+    report = agents.run_campaign(
+        output, data_root=synthetic_research_bundle, worker=worker, runtime=_test_runtime(tmp_path)
+    )
+
+    assert report["status"] == "complete"
+    assert report["dispatch_count"] == agents.NORMAL_DISPATCH_BUDGET == 27
+    assert report["genuine_model_outputs"] is False
+    assert report["agent_improvement_observed_on_audit"] is False
+    assert report["p0_preflight"]["complete"] is True
+    assert len(calls) == 27
+    assert [event["payload"]["decision"] for event in agents.CampaignJournal(output).read() if event["event_type"] == "generation_decision"] == [
+        "retain", "retain", "retain"
+    ]
+
+    agents.run_campaign(
+        output, data_root=synthetic_research_bundle, worker=worker, runtime=_test_runtime(tmp_path)
+    )
+    resumed = agents.campaign_report(output)
+    assert resumed["dispatch_count"] == 27
+    assert len(calls) == 27
+    assert (output / "events.sqlite3").is_file()
+    assert (output / "report.json").is_file()
+
+
+def test_incomplete_p0_blocks_worker_before_any_dispatch(
+    synthetic_research_bundle: Path, tmp_path: Path, monkeypatch
+):
+    real_evaluator = agents.evaluate_policy
+
+    def incomplete_audit(data, policy, *, start, end, friction_scenario):
+        if start == "2025-01-02":
+            return {
+                "status": "incomplete",
+                "start": start,
+                "end": end,
+                "incomplete_date": "2025-08-28",
+                "incomplete_reason": "missing_or_invalid_held_symbol_bar",
+                "missing_observation": {"ticker": "WBA", "date": "2025-08-28"},
+                "last_valuation_date": "2025-08-27",
+                "metrics": None,
+            }
+        return real_evaluator(
+            data, policy, start=start, end=end, friction_scenario=friction_scenario
+        )
+
+    monkeypatch.setattr(agents, "evaluate_policy", incomplete_audit)
+    calls = []
+
+    def forbidden_worker(*args, **kwargs):
+        calls.append((args, kwargs))
+        pytest.fail("incomplete P0 must block before inference")
+
+    output = tmp_path / "campaign-p0-blocked"
+    report = agents.run_campaign(
+        output, data_root=synthetic_research_bundle, worker=forbidden_worker,
+        runtime=_test_runtime(tmp_path),
+    )
+
+    assert report["status"] == "blocked_incomplete_p0"
+    assert report["dispatch_count"] == 0
+    assert report["genuine_model_outputs"] is False
+    assert calls == []
+    assert report["blocked_reason"]["incomplete_receipts"]
+
+
+def test_accepted_revisions_bind_to_later_research_and_self_revision(
+    synthetic_research_bundle: Path, tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(agents, "evaluate_policy", _fake_evaluation)
+    calls = []
+
+    def worker(agent, request, *, runtime, worker_dir):
+        calls.append({"agent": dict(agent), "request": request})
+        if request["phase"] == "self_revision":
+            generation = request["generation"]
+            note = f"R{generation}"
+            response = {
+                "instruction": f"{agent['instruction']}\nRevision {generation}.",
+                "research_notes": note,
+                "parent_agent_hash": agents.agent_hash(agent),
+                "evidence_ids": request["evidence_ids"][:1],
+                "rationale": f"Revise using the measured development evidence for generation {generation}.",
+            }
+        else:
+            sequential = request["phase"] == "sequential_research"
+            if sequential:
+                parent_hash = request["allowed_parent_policy_hashes"][-1]
+                feedback = request["sequential_feedback"]
+                parent = PolicySpec() if feedback is None or feedback.get("policy") is None else PolicySpec(**feedback["policy"])
+            else:
+                parent_hash = agents.policy_hash(PolicySpec())
+                parent = PolicySpec()
+            notes = agent["research_notes"]
+            preferred = (
+                {"breakout_sessions": 10}
+                if not notes
+                else {"volume_multiplier": 2.0}
+                if "R1" in notes
+                else {"exit_sessions": 5}
+                if "R2" in notes
+                else {"volume_multiplier": 1.25}
+            )
+            if preferred.get("breakout_sessions") == parent.breakout_sessions or preferred.get("volume_multiplier") == parent.volume_multiplier or preferred.get("exit_sessions") == parent.exit_sessions:
+                preferred = next(
+                    change
+                    for change in (
+                        {"breakout_sessions": 10 if parent.breakout_sessions != 10 else 30},
+                        {"volume_multiplier": 2.0 if parent.volume_multiplier != 2.0 else 1.25},
+                        {"exit_sessions": 5 if parent.exit_sessions != 5 else 20},
+                    )
+                    if next(iter(change.items()))[1] != agents.policy_primitive(parent)[next(iter(change))]
+                )
+            response = {
+                "parent_policy_hash": parent_hash,
+                "context_sha256": request["context_sha256"],
+                "changes": preferred,
+                "evidence_ids": request["evidence_ids"][:1],
+                "prediction": "The measured policy will improve utility.",
+            }
+        return {"status": "complete", "response": response, "usage": _usage()}
+
+    output = tmp_path / "campaign-recursion"
+    report = agents.run_campaign(
+        output, data_root=synthetic_research_bundle, worker=worker, runtime=_test_runtime(tmp_path)
+    )
+    decisions = [
+        event["payload"]
+        for event in agents.CampaignJournal(output).read()
+        if event["event_type"] == "generation_decision"
+    ]
+    assert [item["decision"] for item in decisions] == ["accepted", "accepted", "retain"]
+    assert report["final_agent_hash"] != agents.agent_hash(agents.BASELINE_AGENT)
+    assert report["audit_decision"]["agent_improvement_observed_on_audit"] is False
+    assert report["audit_decision"]["scripted_gate_outcome"] == "accepted"
+    assert report["agent_improvement_observed_on_audit"] is False
+
+    gen2_revision = next(call for call in calls if call["request"]["phase"] == "self_revision" and call["request"]["generation"] == 2)
+    assert "R1" in gen2_revision["agent"]["research_notes"]
+    gen2_research = next(
+        call for call in calls
+        if call["request"].get("generation") == 2
+        and call["request"]["phase"] == "research"
+        and call["request"]["panel_id"] == "development"
+    )
+    gen3_revision = next(call for call in calls if call["request"]["phase"] == "self_revision" and call["request"]["generation"] == 3)
+    assert gen2_revision["agent"]["research_notes"] == "R1"
+    assert gen2_research["agent"]["research_notes"] == "R2"
+    assert agents.agent_hash(gen2_research["agent"]) == agents.agent_hash(gen3_revision["agent"])
+    assert "selection_verdict" in gen2_revision["request"]
+    assert "selection_research_score" not in gen2_revision["request"]
+    assert "audit" not in json.dumps(gen2_revision["request"], sort_keys=True).lower()
+    seq_second = next(call for call in calls if call["request"]["phase"] == "sequential_research" and call["request"]["proposal_index"] == 2)
+    feedback = seq_second["request"]["sequential_feedback"]
+    assert feedback is not None
+    assert feedback["valid"] is True
+    assert feedback["scenario_metrics"]["base"]["cagr"] is not None
