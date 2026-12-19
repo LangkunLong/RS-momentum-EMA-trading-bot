@@ -1,0 +1,1869 @@
+"""Bounded recursive research controller for the M1 price/volume laboratory."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import time
+from contextlib import contextmanager
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+from core.price_volume_research import (
+    BASE_COST_SCENARIO,
+    STRESS_COST_SCENARIO,
+    PolicySpec,
+    aggregate_research_score,
+    evaluate_policy,
+    load_existing_data,
+    research_utility,
+)
+
+
+MAX_REQUEST_BYTES = 16 * 1024
+MAX_RESPONSE_BYTES = 8 * 1024
+MAX_WORKER_SECONDS = 180
+NORMAL_DISPATCH_BUDGET = 27
+HARD_DISPATCH_LIMIT = 30
+AGENT_CONTENT_BYTES = 6_000
+REVISION_RATIONALE_CHARACTERS = 2_000
+MODEL_ID = "gpt-6.1-terra"
+REASONING_EFFORT = "xhigh"
+PANEL_RANGES = {
+    "development": ("2021-01-04", "2022-12-30"),
+    "selection": ("2023-01-03", "2024-12-31"),
+    "audit": ("2025-01-02", "2025-12-31"),
+    "full": ("2021-01-04", "2025-12-31"),
+}
+DISABLED_FEATURES = (
+    "shell_tool",
+    "plugins",
+    "apps",
+    "multi_agent",
+    "memories",
+    "view_image",
+)
+ALLOWED_WORKER_EVENTS = {
+    "thread.started",
+    "turn.started",
+    "turn.completed",
+    "item.started",
+    "item.completed",
+    "error",
+}
+
+A0_INSTRUCTION = (
+    "Use the supplied observations and measured experiment history to propose a falsifiable price/volume "
+    "experiment. Cite the supplied evidence and state your prediction before evaluation. Distinguish invalid "
+    "experiments, insufficient evidence and measured policy outcomes. Respect the fixed schema, execution rules "
+    "and budgets. When asked to revise your research process, use your measured failures to propose better "
+    "instructions and concise research notes; do not alter evaluation or fabricate outcomes."
+)
+
+BASELINE_AGENT: dict[str, Any] = {
+    "instruction": A0_INSTRUCTION,
+    "research_notes": "",
+    "parent_agent_hash": None,
+    "evidence_ids": [],
+    "rationale": "Frozen researcher reference A0.",
+}
+
+PROPOSAL_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["parent_policy_hash", "context_sha256", "changes", "evidence_ids", "prediction"],
+    "properties": {
+        "parent_policy_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "context_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "changes": {"type": "object", "minProperties": 1, "maxProperties": 1},
+        "evidence_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
+        "prediction": {"type": "string", "minLength": 1, "maxLength": 1000},
+    },
+}
+
+REVISION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["instruction", "research_notes", "parent_agent_hash", "evidence_ids", "rationale"],
+    "properties": {
+        "instruction": {"type": "string", "minLength": 1},
+        "research_notes": {"type": "string"},
+        "parent_agent_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "evidence_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
+        "rationale": {"type": "string", "minLength": 1},
+    },
+}
+
+
+class CampaignError(RuntimeError):
+    """The campaign cannot continue without violating its fixed contract."""
+
+
+class CampaignBlocked(CampaignError):
+    """A preflight or evidence requirement blocks campaign execution."""
+
+
+class UncertainDispatch(CampaignError):
+    """A durable intent exists without a settled worker result."""
+
+
+class InvalidWorkerOutput(ValueError):
+    """A worker response failed local schema or lineage validation."""
+
+
+def canonical_json_bytes(value: object) -> bytes:
+    """Canonical UTF-8 JSON plus the required single final newline."""
+    return (
+        json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        + "\n"
+    ).encode("utf-8")
+
+
+def content_hash(value: object) -> str:
+    return hashlib.sha256(canonical_json_bytes(value)).hexdigest()
+
+
+def file_hash(path: Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def policy_primitive(policy: PolicySpec) -> dict[str, object]:
+    return {
+        "breakout_sessions": policy.breakout_sessions,
+        "volume_multiplier": float(policy.volume_multiplier),
+        "exit_sessions": policy.exit_sessions,
+    }
+
+
+def policy_hash(policy: PolicySpec) -> str:
+    return content_hash(policy_primitive(policy))
+
+
+def agent_hash(agent: dict[str, Any]) -> str:
+    return content_hash(agent)
+
+
+def validate_strategy_proposal(
+    value: object,
+    *,
+    context: dict[str, Any],
+    parent_policy: PolicySpec | None = None,
+) -> PolicySpec:
+    """Accept exactly one permitted policy-field change bound to this context."""
+    required = {"parent_policy_hash", "context_sha256", "changes", "evidence_ids", "prediction"}
+    if not isinstance(value, dict) or set(value) != required:
+        raise InvalidWorkerOutput("proposal schema must contain the exact required keys")
+    parent = parent_policy or PolicySpec()
+    if value["parent_policy_hash"] != policy_hash(parent):
+        raise InvalidWorkerOutput("proposal parent policy hash does not match its request")
+    if value["context_sha256"] != context.get("context_sha256"):
+        raise InvalidWorkerOutput("proposal context hash does not match its request")
+    changes = value["changes"]
+    if not isinstance(changes, dict) or len(changes) != 1:
+        raise InvalidWorkerOutput("proposal must change exactly one strategy field")
+    key, changed_value = next(iter(changes.items()))
+    current = policy_primitive(parent)
+    allowed = {
+        "breakout_sessions": {10, 20, 30, 40, 50, 60},
+        "volume_multiplier": {1, 1.25, 1.5, 1.75, 2},
+        "exit_sessions": {5, 10, 20},
+    }
+    if key not in allowed or type(changed_value) not in {int, float} or changed_value not in allowed[key]:
+        raise InvalidWorkerOutput("proposal value is outside the allowed strategy grammar")
+    if changed_value == current[key]:
+        raise InvalidWorkerOutput("proposal must change its selected policy field")
+    evidence_ids = value["evidence_ids"]
+    permitted_evidence = set(context.get("evidence_ids", ()))
+    if (
+        not isinstance(evidence_ids, list)
+        or any(not isinstance(item, str) or not item for item in evidence_ids)
+        or len(evidence_ids) != len(set(evidence_ids))
+        or not set(evidence_ids) <= permitted_evidence
+    ):
+        raise InvalidWorkerOutput("proposal cites evidence not supplied in the request")
+    prediction = value["prediction"]
+    if not isinstance(prediction, str) or not 1 <= len(prediction) <= 1000:
+        raise InvalidWorkerOutput("proposal prediction must contain 1–1000 characters")
+    values = dict(current)
+    values[key] = changed_value
+    try:
+        return PolicySpec(**values)
+    except (TypeError, ValueError) as exc:
+        raise InvalidWorkerOutput("proposal could not be represented by the fixed policy") from exc
+
+
+def validate_agent_revision(
+    value: object,
+    *,
+    parent: dict[str, Any],
+    evidence_ids: frozenset[str],
+) -> dict[str, Any]:
+    """Validate a self-authored revision and bind it to the exact incumbent."""
+    required = {"instruction", "research_notes", "parent_agent_hash", "evidence_ids", "rationale"}
+    if not isinstance(value, dict) or set(value) != required:
+        raise InvalidWorkerOutput("agent revision must contain the exact required keys")
+    if value["parent_agent_hash"] != agent_hash(parent):
+        raise InvalidWorkerOutput("revision parent does not match the incumbent agent")
+    instruction = value["instruction"]
+    notes = value["research_notes"]
+    rationale = value["rationale"]
+    if not isinstance(instruction, str) or not instruction.strip():
+        raise InvalidWorkerOutput("revision instruction must be non-empty text")
+    if not isinstance(notes, str):
+        raise InvalidWorkerOutput("research_notes must be text")
+    if len((instruction + notes).encode("utf-8")) > AGENT_CONTENT_BYTES:
+        raise InvalidWorkerOutput("instruction plus research_notes exceed 6000 UTF-8 bytes")
+    if not isinstance(rationale, str) or not rationale.strip() or len(rationale) > REVISION_RATIONALE_CHARACTERS:
+        raise InvalidWorkerOutput("revision rationale exceeds the permitted length")
+    cited = value["evidence_ids"]
+    if (
+        not isinstance(cited, list)
+        or any(not isinstance(item, str) or not item for item in cited)
+        or len(cited) != len(set(cited))
+        or not set(cited) <= set(evidence_ids)
+    ):
+        raise InvalidWorkerOutput("revision may cite only supplied development evidence")
+    if instruction == parent.get("instruction") and notes == parent.get("research_notes"):
+        raise InvalidWorkerOutput("revision is a no-op")
+    candidate = {
+        "instruction": instruction,
+        "research_notes": notes,
+        "parent_agent_hash": agent_hash(parent),
+        "evidence_ids": list(cited),
+        "rationale": rationale,
+    }
+    canonical_json_bytes(candidate)
+    return candidate
+
+
+def _worker_schema_for_request(request: dict[str, Any]) -> dict[str, Any]:
+    if request.get("phase") == "self_revision":
+        return REVISION_SCHEMA
+    return PROPOSAL_SCHEMA
+
+
+def _minimal_worker_environment() -> dict[str, str]:
+    """Pass only process essentials and the existing Codex home, never API keys."""
+    allowed = (
+        "PATH",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "CODEX_HOME",
+    )
+    return {name: os.environ[name] for name in allowed if name in os.environ}
+
+
+def build_codex_argv(
+    *,
+    executable: str,
+    worker_dir: Path,
+    schema_path: Path,
+    model: str = MODEL_ID,
+    reasoning_effort: str = REASONING_EFFORT,
+) -> list[str]:
+    """Construct the fixed non-interactive, ephemeral, read-only worker argv."""
+    if model != MODEL_ID or reasoning_effort != REASONING_EFFORT:
+        raise ValueError("M1 model and reasoning effort are immutable")
+    command = [
+        executable,
+        "exec",
+        "--ephemeral",
+        "--ignore-user-config",
+        "--sandbox",
+        "read-only",
+        "--skip-git-repo-check",
+        "--cd",
+        str(Path(worker_dir).resolve()),
+        "--model",
+        model,
+        "--output-schema",
+        str(Path(schema_path).resolve()),
+        "--json",
+        "--color",
+        "never",
+        "-c",
+        f'model_reasoning_effort="{reasoning_effort}"',
+        "-c",
+        'approval_policy="never"',
+        "-c",
+        'web_search="disabled"',
+        "-c",
+        "features.skill_mcp_dependency_install=false",
+    ]
+    for feature in DISABLED_FEATURES:
+        command.extend(("--disable", feature))
+    command.append("-")
+    return command
+
+
+def _terminate_owned_process_tree(process: subprocess.Popen[bytes]) -> None:
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            shell=False,
+            check=False,
+            timeout=10,
+        )
+    else:
+        process.kill()
+
+
+def codex_preflight(runtime: dict[str, Any]) -> dict[str, str]:
+    """Check the existing CLI and required restriction flags without inference."""
+    executable = str(runtime["codex_executable"])
+    environment = _minimal_worker_environment()
+    version = subprocess.run(
+        [executable, "--version"], capture_output=True, text=True,
+        timeout=15, shell=False, env=environment, check=True,
+    ).stdout.strip()
+    help_text = subprocess.run(
+        [executable, "exec", "--help"], capture_output=True, text=True,
+        timeout=15, shell=False, env=environment, check=True,
+    ).stdout
+    required_flags = ("--ephemeral", "--ignore-user-config", "--sandbox", "--output-schema", "--json", "--disable")
+    missing = [flag for flag in required_flags if flag not in help_text]
+    if missing:
+        raise CampaignBlocked(f"installed Codex CLI is missing required restrictions/options: {', '.join(missing)}")
+    login = subprocess.run(
+        [executable, "login", "status"], capture_output=True, text=True,
+        timeout=15, shell=False, env=environment, check=False,
+    )
+    if login.returncode != 0:
+        raise CampaignBlocked("the existing Codex login is unavailable; authenticate before the campaign")
+    return {"codex_version": version, "restrictions": "read-only; tools disabled; web disabled"}
+
+
+def _parse_worker_jsonl(stdout: bytes) -> dict[str, Any]:
+    if len(stdout) > 1024 * 1024:
+        raise InvalidWorkerOutput("worker JSONL exceeded the bounded event output size")
+    final_text: str | None = None
+    usage: dict[str, int] | None = None
+    usage_unknown = False
+    unexpected: list[str] = []
+    failure_events: list[dict[str, Any]] = []
+    for raw_line in stdout.splitlines():
+        if not raw_line.strip():
+            continue
+        try:
+            event = json.loads(raw_line)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise InvalidWorkerOutput("worker emitted malformed JSONL") from exc
+        if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+            raise InvalidWorkerOutput("worker emitted an invalid JSONL event")
+        event_type = event["type"]
+        if event_type in {"turn.failed", "error"}:
+            unexpected.append(event_type)
+            usage_unknown = True
+            if len(failure_events) < 4:
+                failure_events.append({
+                    "type": event_type,
+                    "raw_event": raw_line[:8192].decode("utf-8", errors="ignore"),
+                    "truncated": len(raw_line) > 8192,
+                })
+            continue
+        if event_type not in ALLOWED_WORKER_EVENTS:
+            unexpected.append(event_type)
+            continue
+        item = event.get("item")
+        if isinstance(item, dict):
+            item_type = item.get("type")
+            if item_type not in {None, "agent_message", "reasoning"}:
+                unexpected.append(f"item:{item_type}")
+            if event_type == "item.completed" and item_type == "agent_message":
+                text = item.get("text")
+                if isinstance(text, str):
+                    final_text = text
+        if event_type == "turn.completed":
+            candidate_usage = event.get("usage")
+            if isinstance(candidate_usage, dict):
+                raw_input = candidate_usage.get("input_tokens")
+                raw_output = candidate_usage.get("output_tokens")
+                raw_cached = candidate_usage.get("cached_input_tokens", 0)
+                if (
+                    type(raw_input) is int
+                    and raw_input > 0
+                    and type(raw_output) is int
+                    and raw_output > 0
+                    and type(raw_cached) is int
+                    and raw_cached >= 0
+                ):
+                    if not usage_unknown:
+                        if usage is None:
+                            usage = {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0}
+                        usage["input_tokens"] += raw_input
+                        usage["cached_input_tokens"] += raw_cached
+                        usage["output_tokens"] += raw_output
+                else:
+                    usage_unknown = True
+            else:
+                usage_unknown = True
+    if usage_unknown:
+        usage = None
+    if unexpected:
+        return {"status": "unexpected_event", "usage": usage, "unexpected_events": unexpected,
+                "failure_events": failure_events}
+    if final_text is None:
+        return {"status": "missing_final_message", "usage": usage}
+    if len(final_text.encode("utf-8")) > MAX_RESPONSE_BYTES:
+        return {"status": "response_too_large", "usage": usage}
+    try:
+        response = json.loads(final_text)
+    except json.JSONDecodeError:
+        return {"status": "malformed_response", "usage": usage, "response_text": final_text}
+    return {
+        "status": "complete",
+        "usage": usage,
+        "response": response,
+        "response_text": final_text,
+    }
+
+
+def invoke_codex(
+    agent: dict[str, Any],
+    request: dict[str, Any],
+    *,
+    runtime: dict[str, Any],
+    worker_dir: Path,
+) -> dict[str, Any]:
+    """Invoke the existing Codex CLI once in a fresh read-only worker directory."""
+    request_bytes = canonical_json_bytes({"agent": agent, "request": request})
+    if len(request_bytes) > MAX_REQUEST_BYTES:
+        raise ValueError("worker request exceeds 16 KiB")
+    directory = Path(worker_dir).resolve()
+    source_root = Path(runtime["source_root"]).resolve()
+    if directory == source_root or source_root in directory.parents:
+        raise ValueError("worker directory must be outside the source repository")
+    if not directory.is_dir() or any(directory.iterdir()):
+        raise ValueError("worker directory must exist and be empty")
+    if runtime.get("model", MODEL_ID) != MODEL_ID or runtime.get("reasoning_effort", REASONING_EFFORT) != REASONING_EFFORT:
+        raise ValueError("worker runtime model settings do not match frozen M1 settings")
+    schema = _worker_schema_for_request(request)
+    schema_path = directory / "response.schema.json"
+    schema_path.write_bytes(canonical_json_bytes(schema))
+    argv = build_codex_argv(
+        executable=str(runtime["codex_executable"]),
+        worker_dir=directory,
+        schema_path=schema_path,
+        model=runtime.get("model", MODEL_ID),
+        reasoning_effort=runtime.get("reasoning_effort", REASONING_EFFORT),
+    )
+    timeout = min(MAX_WORKER_SECONDS, int(runtime.get("timeout_seconds", MAX_WORKER_SECONDS)))
+    if timeout <= 0:
+        raise ValueError("worker timeout must be positive")
+    started = time.monotonic()
+    process = subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=directory,
+        env=_minimal_worker_environment(),
+        shell=False,
+        text=False,
+    )
+    on_started = runtime.get("on_worker_started")
+    if callable(on_started):
+        on_started(process.pid)
+    try:
+        stdout, stderr = process.communicate(input=request_bytes, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _terminate_owned_process_tree(process)
+        try:
+            stdout, stderr = process.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            stdout, stderr = process.communicate()
+        return {
+            "status": "timeout",
+            "usage": None,
+            "returncode": process.returncode,
+            "stdout": stdout.decode("utf-8", errors="replace")[:1024 * 1024],
+            "stderr": stderr.decode("utf-8", errors="replace")[:8192],
+            "elapsed_seconds": time.monotonic() - started,
+        }
+    parsed = _parse_worker_jsonl(stdout)
+    parsed["returncode"] = process.returncode
+    parsed["stderr"] = stderr.decode("utf-8", errors="replace")[:8192]
+    parsed["elapsed_seconds"] = time.monotonic() - started
+    if process.returncode != 0 and parsed["status"] == "complete":
+        parsed["status"] = "worker_failed"
+    return parsed
+
+
+def _canonical_payload(value: object) -> str:
+    return canonical_json_bytes(value).decode("utf-8")
+
+
+class CampaignJournal:
+    """One append-only SQLite event table for a bounded campaign."""
+
+    def __init__(self, campaign_dir: Path, *, create_identity: dict[str, Any] | None = None):
+        self.directory = Path(campaign_dir).resolve()
+        self.database = self.directory / "events.sqlite3"
+        if create_identity is not None:
+            unexpected = (
+                [path for path in self.directory.iterdir() if path.name != ".campaign.lock"]
+                if self.directory.exists()
+                else []
+            )
+            if unexpected:
+                raise CampaignError("campaign output directory must be new and empty")
+            self.directory.mkdir(parents=True, exist_ok=True)
+            self._create_schema()
+            self.append("campaign_started", {"schema_version": 1, "identity": create_identity})
+        elif not self.database.is_file():
+            raise CampaignError("campaign event journal is missing")
+        else:
+            self._validate_schema()
+
+    def connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.database, timeout=10)
+        connection.execute("PRAGMA synchronous=FULL")
+        connection.execute("PRAGMA foreign_keys=ON")
+        return connection
+
+    def _create_schema(self) -> None:
+        with sqlite3.connect(self.database) as connection:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute(
+                "CREATE TABLE events (sequence INTEGER PRIMARY KEY, event_type TEXT NOT NULL, payload_json TEXT NOT NULL)"
+            )
+            connection.executescript(
+                "CREATE TRIGGER events_no_update BEFORE UPDATE ON events "
+                "BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;"
+                "CREATE TRIGGER events_no_delete BEFORE DELETE ON events "
+                "BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;"
+            )
+            connection.commit()
+
+    def _validate_schema(self) -> None:
+        with self.connect() as connection:
+            columns = connection.execute("PRAGMA table_info(events)").fetchall()
+            if [(row[1], row[2]) for row in columns] != [
+                ("sequence", "INTEGER"),
+                ("event_type", "TEXT"),
+                ("payload_json", "TEXT"),
+            ]:
+                raise CampaignError("event journal schema does not match version 1")
+            events = self.read()
+            if not events or events[0]["event_type"] != "campaign_started":
+                raise CampaignError("campaign-start identity event is missing")
+            if events[0]["payload"].get("schema_version") != 1:
+                raise CampaignError("unsupported campaign event schema version")
+
+    def append(self, event_type: str, payload: dict[str, Any]) -> int:
+        if not isinstance(event_type, str) or not event_type:
+            raise ValueError("event type must be non-empty text")
+        payload_json = _canonical_payload(payload)
+        with self.connect() as connection:
+            cursor = connection.execute(
+                "INSERT INTO events (event_type, payload_json) VALUES (?, ?)",
+                (event_type, payload_json),
+            )
+            sequence = int(cursor.lastrowid)
+            connection.commit()
+        return sequence
+
+    def read(self) -> list[dict[str, Any]]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT sequence, event_type, payload_json FROM events ORDER BY sequence"
+            ).fetchall()
+        return [
+            {"sequence": int(sequence), "event_type": event_type, "payload": json.loads(payload)}
+            for sequence, event_type, payload in rows
+        ]
+
+    def find(self, event_type: str, field: str, value: object) -> list[dict[str, Any]]:
+        return [
+            event
+            for event in self.read()
+            if event["event_type"] == event_type and event["payload"].get(field) == value
+        ]
+
+
+@contextmanager
+def campaign_lock(campaign_dir: Path) -> Iterator[None]:
+    """Hold one non-blocking output-local OS lock for a whole campaign run."""
+    import msvcrt
+
+    directory = Path(campaign_dir).resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    lock_path = directory / ".campaign.lock"
+    with lock_path.open("a+b") as stream:
+        stream.seek(0)
+        if stream.read(1) == b"":
+            stream.write(b"0")
+            stream.flush()
+        stream.seek(0)
+        try:
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            raise CampaignBlocked("another campaign writer holds the output lock") from exc
+        try:
+            yield
+        finally:
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def _dispatch_count(journal: CampaignJournal) -> int:
+    return sum(1 for event in journal.read() if event["event_type"] == "dispatch_intent")
+
+
+def _call_events(journal: CampaignJournal, call_id: str) -> tuple[dict[str, Any] | None, bool, dict[str, Any] | None]:
+    reserved = False
+    intent: dict[str, Any] | None = None
+    settled = None
+    for event in journal.read():
+        payload = event["payload"]
+        if payload.get("call_id") != call_id:
+            continue
+        reserved = reserved or event["event_type"] == "reserved"
+        if event["event_type"] == "dispatch_intent":
+            intent = payload
+        if event["event_type"] in {"worker_settled", "worker_failed"}:
+            settled = payload
+    return settled, reserved, intent
+
+
+def _dispatch_once(
+    journal: CampaignJournal,
+    *,
+    call_id: str,
+    agent: dict[str, Any],
+    request: dict[str, Any],
+    runtime: dict[str, Any],
+    worker: Callable[..., dict[str, Any]],
+) -> dict[str, Any]:
+    settled, reserved, intent = _call_events(journal, call_id)
+    request_bytes = canonical_json_bytes(request)
+    dispatch_payload = canonical_json_bytes({"agent": agent, "request": request})
+    if len(dispatch_payload) > MAX_REQUEST_BYTES:
+        raise CampaignBlocked("agent plus worker request exceeds the frozen 16 KiB limit")
+    if settled is not None:
+        if intent is None or intent.get("request_sha256") != hashlib.sha256(request_bytes).hexdigest():
+            raise CampaignBlocked(f"settled dispatch {call_id} does not match its journaled request")
+        if intent.get("agent_hash") != agent_hash(agent):
+            raise CampaignBlocked(f"settled dispatch {call_id} does not match its journaled agent")
+        if (
+            intent.get("model") != runtime.get("model", MODEL_ID)
+            or intent.get("reasoning_effort") != runtime.get("reasoning_effort", REASONING_EFFORT)
+        ):
+            raise CampaignBlocked(f"settled dispatch {call_id} does not match its journaled model settings")
+        result = settled["result"]
+        usage = result.get("usage") if isinstance(result, dict) else None
+        if not isinstance(usage, dict) or any(
+            type(usage.get(name)) is not int or usage[name] <= 0
+            for name in ("input_tokens", "output_tokens")
+        ):
+            raise CampaignBlocked(f"worker usage is unknown or invalid for settled call {call_id}")
+        return result
+    if intent:
+        raise UncertainDispatch(f"dispatch {call_id} has no settled result; never redispatch automatically")
+    if reserved:
+        reservations = journal.find("reserved", "call_id", call_id)
+        if reservations and reservations[-1]["payload"].get("request_sha256") != hashlib.sha256(request_bytes).hexdigest():
+            raise CampaignBlocked(f"reservation {call_id} does not match its journaled request")
+    if _dispatch_count(journal) >= NORMAL_DISPATCH_BUDGET:
+        raise CampaignBlocked("the fixed 27-call campaign budget is exhausted")
+    if _dispatch_count(journal) >= HARD_DISPATCH_LIMIT:
+        raise CampaignBlocked("30 durable dispatch intents reached")
+    if not reserved:
+        journal.append("reserved", {"call_id": call_id, "request_sha256": hashlib.sha256(request_bytes).hexdigest()})
+    # This transaction is durable before the worker process or callable begins.
+    journal.append(
+        "dispatch_intent",
+        {
+            "call_id": call_id,
+            "request_sha256": hashlib.sha256(request_bytes).hexdigest(),
+            "request": request,
+            "agent": agent,
+            "agent_hash": agent_hash(agent),
+            "model": runtime.get("model", MODEL_ID),
+            "reasoning_effort": runtime.get("reasoning_effort", REASONING_EFFORT),
+        },
+    )
+    worker_dir = runtime["worker_dir_factory"]()
+    call_runtime = dict(runtime)
+    call_runtime["on_worker_started"] = lambda pid: journal.append(
+        "worker_started", {"call_id": call_id, "pid": int(pid)}
+    )
+    try:
+        result = worker(agent, request, runtime=call_runtime, worker_dir=worker_dir)
+        if not isinstance(result, dict):
+            raise TypeError("worker returned a non-object result")
+    except Exception as exc:
+        failure = {
+            "status": "worker_failed",
+            "usage": None,
+            "error_type": type(exc).__name__,
+            "error": str(exc)[:2000],
+        }
+        journal.append("worker_failed", {"call_id": call_id, "result": failure})
+        raise CampaignBlocked(f"worker failed after dispatch intent for {call_id}; no retry: {type(exc).__name__}") from exc
+    finally:
+        if runtime.get("cleanup_worker_dirs"):
+            shutil.rmtree(worker_dir, ignore_errors=True)
+    journal.append("worker_settled", {"call_id": call_id, "result": result})
+    if result.get("usage") is None:
+        raise CampaignBlocked(f"worker usage is unknown for {call_id}; further inference is blocked")
+    usage = result["usage"]
+    if not isinstance(usage, dict) or any(
+        type(usage.get(name)) is not int or usage[name] <= 0
+        for name in ("input_tokens", "output_tokens")
+    ):
+        raise CampaignBlocked(f"worker usage is invalid for {call_id}; further inference is blocked")
+    if "cached_input_tokens" in usage and (
+        type(usage["cached_input_tokens"]) is not int or usage["cached_input_tokens"] < 0
+    ):
+        raise CampaignBlocked(f"worker cached usage is invalid for {call_id}; further inference is blocked")
+    return result
+
+
+def _event_once(
+    journal: CampaignJournal,
+    event_type: str,
+    event_id: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    for event in journal.read():
+        if event["event_type"] == event_type and event["payload"].get("event_id") == event_id:
+            return event["payload"]
+    journal.append(event_type, {"event_id": event_id, **payload})
+    return {"event_id": event_id, **payload}
+
+
+def _usage_totals(results: list[dict[str, Any]]) -> dict[str, int]:
+    totals = {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0}
+    for result in results:
+        usage = result.get("usage")
+        if not isinstance(usage, dict):
+            raise CampaignBlocked("unknown model usage blocks campaign progress")
+        for name in totals:
+            value = usage.get(name, 0)
+            if type(value) is not int or value < 0:
+                raise CampaignBlocked(f"invalid worker usage field: {name}")
+            totals[name] += value
+    return totals
+
+
+def _panel_packet(
+    *,
+    panel_id: str,
+    panel: tuple[str, str],
+    data: dict[str, Any],
+    p0_receipts: dict[str, dict[str, Any]],
+    evidence_ids: list[str],
+) -> dict[str, Any]:
+    def compact_metrics(metrics: object) -> dict[str, Any] | None:
+        if not isinstance(metrics, dict):
+            return None
+        keys = (
+            "initial_equity", "final_equity", "total_return", "cagr", "max_drawdown",
+            "closed_trade_count", "win_rate", "realized_pnl", "unrealized_pnl",
+            "mean_exposure", "turnover", "friction_costs",
+        )
+        return {key: metrics.get(key) for key in keys}
+
+    p0_summary = {
+        scenario_id: {
+            "status": receipt.get("status"),
+            "metrics": compact_metrics(receipt.get("metrics")),
+            "coverage_warnings": {
+                key: (len(value) if isinstance(value, list) else value)
+                for key, value in receipt.get("coverage_warnings", {}).items()
+            },
+        }
+        for scenario_id, receipt in p0_receipts.items()
+    }
+    return {
+        "panel_id": panel_id,
+        "panel_start": panel[0],
+        "panel_end": panel[1],
+        "data_hashes": dict(data.get("input_hashes", {})),
+        "p0_policy": policy_primitive(PolicySpec()),
+        "p0_results": p0_summary,
+        "coverage_warnings": data.get("coverage_warnings", {}),
+        "allowed_changes": {
+            "breakout_sessions": [10, 20, 30, 40, 50, 60],
+            "volume_multiplier": [1, 1.25, 1.5, 1.75, 2],
+            "exit_sessions": [5, 10, 20],
+        },
+        "evidence_ids": list(evidence_ids),
+    }
+
+
+def _context(request: dict[str, Any]) -> dict[str, Any]:
+    result = dict(request)
+    result.pop("context_sha256", None)
+    result["context_sha256"] = content_hash(result)
+    return result
+
+
+def _policy_receipts(
+    journal: CampaignJournal,
+    *,
+    data: dict[str, Any],
+    policy: PolicySpec,
+    start: str,
+    end: str,
+    receipt_prefix: str,
+) -> dict[str, dict[str, Any]]:
+    results: dict[str, dict[str, Any]] = {}
+    for scenario in (BASE_COST_SCENARIO, STRESS_COST_SCENARIO):
+        event_id = f"{receipt_prefix}:{scenario.scenario_id}"
+        existing = next(
+            (
+                event["payload"]["result"]
+                for event in journal.read()
+                if event["event_type"] == "policy_evaluated"
+                and event["payload"].get("event_id") == event_id
+            ),
+            None,
+        )
+        if existing is None:
+            evaluated = evaluate_policy(
+                data,
+                policy,
+                start=start,
+                end=end,
+                friction_scenario=scenario,
+            )
+            event = _event_once(
+                journal,
+                "policy_evaluated",
+                event_id,
+                {"policy_hash": policy_hash(policy), "result": evaluated},
+            )
+            existing = event["result"]
+        results[scenario.scenario_id] = existing
+    return results
+
+
+def _research_call(
+    journal: CampaignJournal,
+    *,
+    agent: dict[str, Any],
+    request: dict[str, Any],
+    call_id: str,
+    runtime: dict[str, Any],
+    worker: Callable[..., dict[str, Any]],
+    parent_policy: PolicySpec,
+    data: dict[str, Any],
+    p0_evaluation: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    response = _dispatch_once(
+        journal,
+        call_id=call_id,
+        agent=agent,
+        request=request,
+        runtime=runtime,
+        worker=worker,
+    )
+    valid = False
+    policy = None
+    reason = response.get("status", "unknown_worker_status")
+    if response.get("status") == "complete" and isinstance(response.get("response"), dict):
+        try:
+            policy = validate_strategy_proposal(
+                response["response"],
+                context=request,
+                parent_policy=parent_policy,
+            )
+            valid = True
+            reason = "valid"
+        except InvalidWorkerOutput as exc:
+            reason = str(exc)
+    evaluated = None
+    utility = None
+    if valid and policy is not None:
+        policy_event_id = f"{call_id}:policy"
+        policy_results = _policy_receipts(
+            journal,
+            data=data,
+            policy=policy,
+            start=request["panel_start"],
+            end=request["panel_end"],
+            receipt_prefix=policy_event_id,
+        )
+        evaluated = {"policy": policy_primitive(policy), "scenarios": policy_results}
+        utility = research_utility(p0_evaluation, policy_results)
+    else:
+        # A metered malformed response remains visible and consumes its slot.
+        if response.get("status") not in {"complete", "malformed_response", "response_too_large", "missing_final_message"}:
+            raise CampaignBlocked(f"worker/runtime/tool failure blocks campaign progress: {reason}")
+        utility = {
+            "comparable": True,
+            "utility": 0.0,
+            "reason": "invalid_worker_output",
+            "detail": reason,
+        }
+    return {
+        "call_id": call_id,
+        "agent_hash": agent_hash(agent),
+        "valid": valid,
+        "reason": reason,
+        "policy": None if policy is None else policy_primitive(policy),
+        "prediction": response.get("response", {}).get("prediction") if isinstance(response.get("response"), dict) else None,
+        "usage": response["usage"],
+        "evaluation": evaluated,
+        "utility": utility,
+    }
+
+
+def _p0_panels(journal: CampaignJournal, data: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    receipts: dict[str, dict[str, Any]] = {}
+    policy = PolicySpec()
+    for panel_id, (start, end) in PANEL_RANGES.items():
+        receipts[panel_id] = _policy_receipts(
+            journal,
+            data=data,
+            policy=policy,
+            start=start,
+            end=end,
+            receipt_prefix=f"p0:{panel_id}",
+        )
+    return receipts
+
+
+def _p0_is_complete(receipts: dict[str, dict[str, Any]]) -> bool:
+    return all(
+        scenario in receipts[panel_id]
+        and receipts[panel_id][scenario].get("status") == "complete"
+        and isinstance(receipts[panel_id][scenario].get("metrics"), dict)
+        for panel_id in PANEL_RANGES
+        for scenario in (BASE_COST_SCENARIO.scenario_id, STRESS_COST_SCENARIO.scenario_id)
+    )
+
+
+def _receipt_evidence_ids(panel_id: str) -> list[str]:
+    return [f"p0:{panel_id}:{scenario}" for scenario in ("base", "stress")]
+
+
+def _proposal_summary(proposal: dict[str, Any], index: int) -> dict[str, Any]:
+    evaluation = proposal.get("evaluation")
+    scenarios = {} if not isinstance(evaluation, dict) else evaluation.get("scenarios", {})
+    metric_keys = (
+        "total_return", "cagr", "max_drawdown", "closed_trade_count", "win_rate",
+        "realized_pnl", "unrealized_pnl", "mean_exposure", "turnover", "friction_costs",
+    )
+    metrics = {
+        scenario_id: {
+            key: result["metrics"].get(key)
+            for key in metric_keys
+        }
+        for scenario_id, result in scenarios.items()
+        if isinstance(result, dict) and isinstance(result.get("metrics"), dict)
+    }
+    return {
+        "evidence_id": proposal["evidence_id"],
+        "proposal_index": index,
+        "valid": proposal["valid"],
+        "reason": proposal["reason"],
+        "policy": proposal["policy"],
+        "prediction": proposal["prediction"],
+        "utility": proposal["utility"],
+        "scenario_metrics": metrics,
+        "duplicate_of": proposal.get("duplicate_of"),
+    }
+
+
+def _agent_panel(
+    journal: CampaignJournal,
+    *,
+    data: dict[str, Any],
+    agent: dict[str, Any],
+    panel_id: str,
+    stage: str,
+    generation: int,
+    p0_receipts: dict[str, dict[str, Any]],
+    runtime: dict[str, Any],
+    worker: Callable[..., dict[str, Any]],
+    branch_feedback: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    start, end = PANEL_RANGES[panel_id]
+    evidence_ids = _receipt_evidence_ids(panel_id)
+    packet = _panel_packet(
+        panel_id=panel_id,
+        panel=(start, end),
+        data=data,
+        p0_receipts=p0_receipts,
+        evidence_ids=evidence_ids,
+    )
+    proposals: list[dict[str, Any]] = []
+    prior_by_policy: dict[str, int] = {}
+    for slot in (1, 2):
+        call_id = f"{stage}:g{generation}:{agent_hash(agent)}:{panel_id}:{slot}"
+        request_fields: dict[str, Any] = {
+            "phase": "research",
+            "generation": generation,
+            "panel_id": panel_id,
+            "proposal_index": slot,
+            "panel_start": start,
+            "panel_end": end,
+            "parent_policy_hash": policy_hash(PolicySpec()),
+            "evidence_ids": evidence_ids,
+            "evaluation_packet": packet,
+        }
+        if branch_feedback is not None:
+            request_fields["sequential_feedback"] = branch_feedback
+        request = _context(request_fields)
+        proposal = _research_call(
+            journal,
+            agent=agent,
+            request=request,
+            call_id=call_id,
+            runtime=runtime,
+            worker=worker,
+            parent_policy=PolicySpec(),
+            data=data,
+            p0_evaluation=p0_receipts[panel_id],
+        )
+        proposal["evidence_id"] = f"{stage}:g{generation}:{agent_hash(agent)}:{panel_id}:proposal:{slot}"
+        digest = None if proposal["policy"] is None else content_hash(proposal["policy"])
+        if digest is not None and digest in prior_by_policy:
+            proposal["duplicate_of"] = prior_by_policy[digest]
+        elif digest is not None:
+            prior_by_policy[digest] = slot
+            proposal["duplicate_of"] = None
+        proposal["request_sha256"] = hashlib.sha256(canonical_json_bytes(request)).hexdigest()
+        proposal_event_id = proposal["evidence_id"]
+        _event_once(journal, "proposal_evaluated", proposal_event_id, {"receipt": proposal})
+        proposals.append(proposal)
+
+    score = aggregate_research_score([item["utility"] for item in proposals])
+    usage = _usage_totals(proposals)
+    return {
+        "agent_hash": agent_hash(agent),
+        "panel_id": panel_id,
+        "proposals": proposals,
+        "proposal_summaries": [_proposal_summary(item, index) for index, item in enumerate(proposals, 1)],
+        "research_score": score,
+        "all_valid": all(item["valid"] for item in proposals),
+        "all_comparable": score["comparable"],
+        "usage": usage,
+    }
+
+
+def decide_acceptance(incumbent: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
+    """Apply the frozen selection score, completeness, validity and token gate."""
+    if not incumbent.get("all_valid") or not candidate.get("all_valid"):
+        return {"decision": "retain", "reason": "invalid_proposal", "score_gain": None}
+    if not incumbent.get("all_comparable") or not candidate.get("all_comparable"):
+        return {"decision": "retain", "reason": "incomplete_or_incomparable_selection", "score_gain": None}
+    incumbent_score = incumbent["research_score"].get("research_score")
+    candidate_score = candidate["research_score"].get("research_score")
+    if incumbent_score is None or candidate_score is None:
+        return {"decision": "retain", "reason": "null_research_score", "score_gain": None}
+    score_gain_decimal = Decimal(str(candidate_score)) - Decimal(str(incumbent_score))
+    score_gain = float(score_gain_decimal)
+    incumbent_usage = incumbent["usage"]
+    candidate_usage = candidate["usage"]
+    incumbent_tokens = incumbent_usage["input_tokens"] + incumbent_usage["output_tokens"]
+    candidate_tokens = candidate_usage["input_tokens"] + candidate_usage["output_tokens"]
+    token_gate = candidate_tokens <= 1.25 * incumbent_tokens
+    passed = score_gain_decimal >= Decimal("0.0001") and token_gate
+    return {
+        "decision": "accepted" if passed else "retain",
+        "reason": "gate_passed" if passed else (
+            "insufficient_selection_gain" if score_gain_decimal < Decimal("0.0001") else "selection_token_budget_exceeded"
+        ),
+        "incumbent_research_score": float(incumbent_score),
+        "candidate_research_score": float(candidate_score),
+        "score_gain": score_gain,
+        "incumbent_selection_tokens": incumbent_tokens,
+        "candidate_selection_tokens": candidate_tokens,
+        "candidate_cached_input_tokens": candidate_usage["cached_input_tokens"],
+        "token_limit": 1.25 * incumbent_tokens,
+    }
+
+
+def _revision_call(
+    journal: CampaignJournal,
+    *,
+    agent: dict[str, Any],
+    generation: int,
+    active_record: dict[str, Any],
+    selection_verdict: dict[str, Any],
+    runtime: dict[str, Any],
+    worker: Callable[..., dict[str, Any]],
+) -> dict[str, Any]:
+    development = active_record["development"]
+    development_receipts = [
+        summary
+        for panel_record in development
+        for summary in panel_record["proposal_summaries"]
+    ]
+    evidence_ids = [receipt["evidence_id"] for receipt in development_receipts]
+    request = _context(
+        {
+            "phase": "self_revision",
+            "generation": generation,
+            "parent_agent_hash": agent_hash(agent),
+            "development_receipts": development_receipts,
+            "selection_verdict": dict(selection_verdict),
+            "evidence_ids": evidence_ids,
+        }
+    )
+    call_id = f"self_revision:g{generation}:{agent_hash(agent)}"
+    response = _dispatch_once(
+        journal,
+        call_id=call_id,
+        agent=agent,
+        request=request,
+        runtime=runtime,
+        worker=worker,
+    )
+    candidate = None
+    reason = response.get("status", "unknown_worker_status")
+    if response.get("status") == "complete" and isinstance(response.get("response"), dict):
+        try:
+            candidate = validate_agent_revision(
+                response["response"],
+                parent=agent,
+                evidence_ids=frozenset(evidence_ids),
+            )
+            reason = "valid_revision"
+        except InvalidWorkerOutput as exc:
+            reason = str(exc)
+    elif response.get("status") not in {
+        "malformed_response", "response_too_large", "missing_final_message"
+    }:
+        raise CampaignBlocked(f"revision worker/runtime/tool failure blocks campaign: {reason}")
+    revision = {
+        "call_id": call_id,
+        "parent_agent_hash": agent_hash(agent),
+        "candidate_agent": candidate,
+        "candidate_agent_hash": None if candidate is None else agent_hash(candidate),
+        "valid": candidate is not None,
+        "reason": reason,
+        "usage": response["usage"],
+        "request_sha256": hashlib.sha256(canonical_json_bytes(request)).hexdigest(),
+    }
+    _event_once(journal, "agent_revision", call_id, {"revision": revision})
+    return revision
+
+
+def _campaign_source_hashes() -> dict[str, str]:
+    root = Path(__file__).resolve().parents[1]
+    names = (
+        "core/price_volume_research.py",
+        "core/price_volume_agents.py",
+        "core/backtest_fills.py",
+        "price_volume_research.py",
+    )
+    return {name: file_hash(root / name) for name in names if (root / name).is_file()}
+
+
+def _campaign_identity(data_root: Path, data: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "data_root": str(Path(data_root).resolve()),
+        "input_hashes": dict(data.get("input_hashes", {})),
+        "data_bundle_kind": data.get("metadata", {}).get("bundle_kind"),
+        "source_hashes": _campaign_source_hashes(),
+        "python_version": __import__("sys").version.split()[0],
+        "pandas_version": __import__("pandas").__version__,
+        "model": MODEL_ID,
+        "reasoning_effort": REASONING_EFFORT,
+        "a0": BASELINE_AGENT,
+        "a0_hash": agent_hash(BASELINE_AGENT),
+        "p0": policy_primitive(PolicySpec()),
+        "panels": PANEL_RANGES,
+        "normal_dispatch_budget": NORMAL_DISPATCH_BUDGET,
+        "hard_dispatch_limit": HARD_DISPATCH_LIMIT,
+    }
+
+
+def _default_runtime(source_root: Path) -> dict[str, Any]:
+    executable = shutil.which("codex")
+    if executable is None:
+        raise CampaignBlocked("Codex CLI was not found on PATH")
+    return {
+        "codex_executable": executable,
+        "source_root": str(source_root.resolve()),
+        "model": MODEL_ID,
+        "reasoning_effort": REASONING_EFFORT,
+        "timeout_seconds": MAX_WORKER_SECONDS,
+        "worker_dir_factory": lambda: Path(tempfile.mkdtemp(prefix="codex-m1-worker-")),
+        "cleanup_worker_dirs": True,
+    }
+
+
+def _record_generation_decision(
+    journal: CampaignJournal,
+    *,
+    generation: int,
+    revision: dict[str, Any],
+    decision: dict[str, Any],
+    active_agent: dict[str, Any],
+    candidate_agent: dict[str, Any] | None,
+) -> dict[str, Any]:
+    event_id = f"generation:{generation}:decision"
+    payload = {
+        "generation": generation,
+        "revision_call_id": revision["call_id"],
+        "revision_valid": revision["valid"],
+        "revision_reason": revision["reason"],
+        "candidate_agent_hash": None if candidate_agent is None else agent_hash(candidate_agent),
+        "incumbent_agent_hash": agent_hash(active_agent),
+        **decision,
+    }
+    _event_once(journal, "generation_decision", event_id, payload)
+    return payload
+
+
+def _sequential_proposal(
+    journal: CampaignJournal,
+    *,
+    data: dict[str, Any],
+    agent: dict[str, Any],
+    arm: str,
+    slot: int,
+    previous: dict[str, Any] | None,
+    p0_receipts: dict[str, dict[str, Any]],
+    runtime: dict[str, Any],
+    worker: Callable[..., dict[str, Any]],
+) -> dict[str, Any]:
+    start, end = PANEL_RANGES["full"]
+    p0 = PolicySpec()
+    available: dict[str, PolicySpec] = {policy_hash(p0): p0}
+    if previous is not None and previous.get("policy") is not None:
+        prior_values = previous["policy"]
+        prior_policy = PolicySpec(**prior_values)
+        available[policy_hash(prior_policy)] = prior_policy
+    evidence_ids = _receipt_evidence_ids("full")
+    feedback = None if previous is None else _proposal_summary(previous, 1)
+    request = _context(
+        {
+            "phase": "sequential_research",
+            "arm": arm,
+            "proposal_index": slot,
+            "panel_id": "full",
+            "panel_start": start,
+            "panel_end": end,
+            "evaluation_packet": _panel_packet(
+                panel_id="full",
+                panel=(start, end),
+                data=data,
+                p0_receipts=p0_receipts,
+                evidence_ids=evidence_ids,
+            ),
+            "allowed_parent_policy_hashes": list(available),
+            "evidence_ids": evidence_ids,
+            "sequential_feedback": feedback,
+        }
+    )
+    call_id = f"sequential:{arm}:{agent_hash(agent)}:{slot}"
+    response = _dispatch_once(
+        journal,
+        call_id=call_id,
+        agent=agent,
+        request=request,
+        runtime=runtime,
+        worker=worker,
+    )
+    valid = False
+    chosen = None
+    policy = None
+    reason = response.get("status", "unknown_worker_status")
+    if response.get("status") == "complete" and isinstance(response.get("response"), dict):
+        output = response["response"]
+        chosen = available.get(output.get("parent_policy_hash"))
+        if chosen is None:
+            reason = "sequential proposal named an unavailable parent"
+        else:
+            try:
+                policy = validate_strategy_proposal(output, context=request, parent_policy=chosen)
+                valid = True
+                reason = "valid"
+            except InvalidWorkerOutput as exc:
+                reason = str(exc)
+    elif response.get("status") not in {"malformed_response", "response_too_large", "missing_final_message"}:
+        raise CampaignBlocked(f"sequential worker/runtime/tool failure blocks campaign: {reason}")
+
+    utility: dict[str, Any]
+    evaluation = None
+    if valid and policy is not None and chosen is not None:
+        actual = _policy_receipts(
+            journal,
+            data=data,
+            policy=policy,
+            start=start,
+            end=end,
+            receipt_prefix=f"{call_id}:policy",
+        )
+        if policy_hash(chosen) == policy_hash(p0):
+            parent_receipts = p0_receipts["full"]
+        elif previous is not None and previous.get("evaluation") is not None:
+            parent_receipts = previous["evaluation"]["scenarios"]
+        else:  # pragma: no cover - parent map is built only from a valid previous policy
+            raise CampaignError("sequential parent receipt is missing")
+        utility = research_utility(parent_receipts, actual)
+        evaluation = {"policy": policy_primitive(policy), "scenarios": actual}
+    else:
+        if response.get("status") not in {"complete", "malformed_response", "response_too_large", "missing_final_message"}:
+            raise CampaignBlocked(f"sequential worker failure blocks campaign: {reason}")
+        utility = {"comparable": True, "utility": 0.0, "reason": "invalid_worker_output", "detail": reason}
+
+    receipt = {
+        "call_id": call_id,
+        "evidence_id": f"{call_id}:proposal",
+        "agent_hash": agent_hash(agent),
+        "valid": valid,
+        "reason": reason,
+        "parent_policy_hash": None if chosen is None else policy_hash(chosen),
+        "policy": None if policy is None else policy_primitive(policy),
+        "prediction": response.get("response", {}).get("prediction") if isinstance(response.get("response"), dict) else None,
+        "usage": response["usage"],
+        "evaluation": evaluation,
+        "utility": utility,
+        "request_sha256": hashlib.sha256(canonical_json_bytes(request)).hexdigest(),
+        "sequential_feedback_sha256": None if feedback is None else content_hash(feedback),
+    }
+    _event_once(journal, "sequential_proposal", call_id, {"receipt": receipt})
+    return receipt
+
+
+def run_campaign(
+    campaign_dir: Path,
+    *,
+    data_root: Path,
+    worker: Callable[..., dict[str, Any]] = invoke_codex,
+    runtime: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run or resume one fixed M1 campaign; incomplete P0 blocks inference."""
+    resolved_data_root = Path(data_root).resolve()
+    data = load_existing_data(resolved_data_root)
+    source_root = Path(__file__).resolve().parents[1]
+    actual_runtime = dict(runtime or _default_runtime(source_root))
+    actual_runtime.setdefault("model", MODEL_ID)
+    actual_runtime.setdefault("reasoning_effort", REASONING_EFFORT)
+    if actual_runtime["model"] != MODEL_ID or actual_runtime["reasoning_effort"] != REASONING_EFFORT:
+        raise CampaignBlocked("campaign model and reasoning effort are frozen for M1")
+    actual_runtime.setdefault("source_root", str(source_root))
+    actual_runtime.setdefault(
+        "worker_dir_factory", lambda: Path(tempfile.mkdtemp(prefix="codex-m1-worker-"))
+    )
+    identity = json.loads(canonical_json_bytes(_campaign_identity(resolved_data_root, data)))
+    identity["codex_executable"] = str(actual_runtime.get("codex_executable", "injected-worker"))
+    identity["worker_kind"] = "codex_cli" if worker is invoke_codex else "scripted_worker"
+
+    with campaign_lock(Path(campaign_dir)):
+        journal_path = Path(campaign_dir).resolve() / "events.sqlite3"
+        if journal_path.exists():
+            journal = CampaignJournal(Path(campaign_dir))
+            started = journal.read()[0]["payload"]["identity"]
+            if started != identity:
+                raise CampaignBlocked("campaign source, data, A0, P0 or runtime identity changed")
+        else:
+            journal = CampaignJournal(Path(campaign_dir), create_identity=identity)
+
+        if any(event["event_type"] == "campaign_finished" for event in journal.read()):
+            report = campaign_report(Path(campaign_dir))
+            _write_campaign_report(Path(campaign_dir), report)
+            return report
+
+        p0_receipts = _p0_panels(journal, data)
+        if not _p0_is_complete(p0_receipts):
+            incomplete = [
+                {
+                    "panel_id": panel_id,
+                    "scenario_id": scenario_id,
+                    "status": result.get("status"),
+                    "incomplete_date": result.get("incomplete_date"),
+                    "incomplete_reason": result.get("incomplete_reason"),
+                    "missing_observation": result.get("missing_observation"),
+                    "last_valuation_date": result.get("last_valuation_date"),
+                }
+                for panel_id, scenario_receipts in p0_receipts.items()
+                for scenario_id, result in scenario_receipts.items()
+                if result.get("status") != "complete"
+            ]
+            _event_once(
+                journal,
+                "campaign_blocked",
+                "p0-incomplete",
+                {"status": "blocked_incomplete_p0", "incomplete_receipts": incomplete},
+            )
+            report = campaign_report(Path(campaign_dir))
+            _write_campaign_report(Path(campaign_dir), report)
+            return report
+
+        if worker is invoke_codex:
+            runtime_check = codex_preflight(actual_runtime)
+            prior_runtime_check = next(
+                (
+                    event["payload"]
+                    for event in journal.read()
+                    if event["event_type"] == "runtime_preflight"
+                    and event["payload"].get("event_id") == "codex"
+                ),
+                None,
+            )
+            if prior_runtime_check is not None and {
+                key: value for key, value in prior_runtime_check.items() if key != "event_id"
+            } != runtime_check:
+                raise CampaignBlocked("Codex runtime version or restrictions changed during the campaign")
+            _event_once(journal, "runtime_preflight", "codex", runtime_check)
+
+        development = _agent_panel(
+            journal,
+            data=data,
+            agent=BASELINE_AGENT,
+            panel_id="development",
+            stage="baseline",
+            generation=0,
+            p0_receipts=p0_receipts,
+            runtime=actual_runtime,
+            worker=worker,
+        )
+        selection = _agent_panel(
+            journal,
+            data=data,
+            agent=BASELINE_AGENT,
+            panel_id="selection",
+            stage="baseline",
+            generation=0,
+            p0_receipts=p0_receipts,
+            runtime=actual_runtime,
+            worker=worker,
+        )
+        if not selection["all_comparable"]:
+            _event_once(
+                journal,
+                "campaign_blocked",
+                "a0-selection-incomplete",
+                {
+                    "status": "blocked_incomplete_a0_selection",
+                    "agent_hash": agent_hash(BASELINE_AGENT),
+                    "research_score": selection["research_score"],
+                    "incomparable_proposals": [
+                        {"call_id": item["call_id"], "reason": item["utility"].get("reason")}
+                        for item in selection["proposals"]
+                        if not item["utility"].get("comparable")
+                    ],
+                },
+            )
+            report = campaign_report(Path(campaign_dir))
+            _write_campaign_report(Path(campaign_dir), report)
+            return report
+        active_agent = BASELINE_AGENT
+        active_record = {"development": [development], "selection": selection}
+        active_verdict: dict[str, Any] = {"decision": "reference_A0", "generation": None}
+        agent_records = {agent_hash(BASELINE_AGENT): active_record}
+        verdicts = {agent_hash(BASELINE_AGENT): active_verdict}
+
+        for generation in range(1, 4):
+            revision = _revision_call(
+                journal,
+                agent=active_agent,
+                generation=generation,
+                active_record=active_record,
+                selection_verdict=verdicts[agent_hash(active_agent)],
+                runtime=actual_runtime,
+                worker=worker,
+            )
+            candidate_agent = revision["candidate_agent"]
+            if candidate_agent is None:
+                decision = {
+                    "decision": "retain",
+                    "reason": f"invalid_revision:{revision['reason']}",
+                    "skipped_undispatched_proposals": 4,
+                }
+                event = _record_generation_decision(
+                    journal,
+                    generation=generation,
+                    revision=revision,
+                    decision=decision,
+                    active_agent=active_agent,
+                    candidate_agent=None,
+                )
+                verdicts[agent_hash(active_agent)] = {
+                    "decision": event["decision"],
+                    "generation": generation,
+                }
+                continue
+
+            candidate_development = _agent_panel(
+                journal,
+                data=data,
+                agent=candidate_agent,
+                panel_id="development",
+                stage="candidate",
+                generation=generation,
+                p0_receipts=p0_receipts,
+                runtime=actual_runtime,
+                worker=worker,
+            )
+            candidate_selection = _agent_panel(
+                journal,
+                data=data,
+                agent=candidate_agent,
+                panel_id="selection",
+                stage="candidate",
+                generation=generation,
+                p0_receipts=p0_receipts,
+                runtime=actual_runtime,
+                worker=worker,
+            )
+            candidate_record = {
+                "development": [candidate_development],
+                "selection": candidate_selection,
+            }
+            agent_records[agent_hash(candidate_agent)] = candidate_record
+            decision = decide_acceptance(active_record["selection"], candidate_selection)
+            event = _record_generation_decision(
+                journal,
+                generation=generation,
+                revision=revision,
+                decision=decision,
+                active_agent=active_agent,
+                candidate_agent=candidate_agent,
+            )
+            verdicts[agent_hash(active_agent)] = {
+                "decision": "retained" if decision["decision"] != "accepted" else "superseded",
+                "generation": generation,
+            }
+            if decision["decision"] == "accepted":
+                active_agent = candidate_agent
+                active_record = candidate_record
+                verdicts[agent_hash(active_agent)] = {"decision": "accepted", "generation": generation}
+
+        final_agent = active_agent
+        final_agent_hash = agent_hash(final_agent)
+        audit_a0 = _agent_panel(
+            journal,
+            data=data,
+            agent=BASELINE_AGENT,
+            panel_id="audit",
+            stage="audit_A0",
+            generation=3,
+            p0_receipts=p0_receipts,
+            runtime=actual_runtime,
+            worker=worker,
+        )
+        audit_final = _agent_panel(
+            journal,
+            data=data,
+            agent=final_agent,
+            panel_id="audit",
+            stage="audit_final",
+            generation=3,
+            p0_receipts=p0_receipts,
+            runtime=actual_runtime,
+            worker=worker,
+        )
+        audit_decision = decide_acceptance(audit_a0, audit_final)
+        if final_agent_hash == agent_hash(BASELINE_AGENT):
+            audit_decision = {
+                **audit_decision,
+                "reason": "final_agent_is_A0_repeated_sample_variation_only",
+            }
+        gate_passed = audit_decision["decision"] == "accepted"
+        genuine_worker = worker is invoke_codex
+        audit_decision["agent_improvement_observed_on_audit"] = bool(
+            genuine_worker and final_agent_hash != agent_hash(BASELINE_AGENT) and gate_passed
+        )
+        if not genuine_worker:
+            audit_decision["scripted_gate_outcome"] = "accepted" if gate_passed else "retained"
+        _event_once(journal, "audit_decision", "final-audit", audit_decision)
+
+        sequential: dict[str, list[dict[str, Any]]] = {}
+        for arm, arm_agent in (("A0", BASELINE_AGENT), ("final", final_agent)):
+            first = _sequential_proposal(
+                journal,
+                data=data,
+                agent=arm_agent,
+                arm=arm,
+                slot=1,
+                previous=None,
+                p0_receipts=p0_receipts,
+                runtime=actual_runtime,
+                worker=worker,
+            )
+            second = _sequential_proposal(
+                journal,
+                data=data,
+                agent=arm_agent,
+                arm=arm,
+                slot=2,
+                previous=first,
+                p0_receipts=p0_receipts,
+                runtime=actual_runtime,
+                worker=worker,
+            )
+            sequential[arm] = [first, second]
+
+        total_dispatches = _dispatch_count(journal)
+        if total_dispatches > NORMAL_DISPATCH_BUDGET:
+            raise CampaignBlocked("campaign exceeded the fixed 27-call protocol")
+        _event_once(
+            journal,
+            "campaign_finished",
+            "complete",
+            {
+                "status": "complete",
+                "final_agent_hash": final_agent_hash,
+                "audit_decision": audit_decision,
+                "dispatch_count": total_dispatches,
+                "scripted_worker": worker is not invoke_codex,
+            },
+        )
+        report = campaign_report(Path(campaign_dir))
+        _write_campaign_report(Path(campaign_dir), report)
+        return report
+
+
+def campaign_report(campaign_dir: Path) -> dict[str, Any]:
+    """Derive a compact status report from the append-only event journal."""
+    journal = CampaignJournal(Path(campaign_dir))
+    events = journal.read()
+    identity = events[0]["payload"]["identity"]
+    payloads = [(event["event_type"], event["payload"]) for event in events]
+    finished = next((payload for kind, payload in payloads if kind == "campaign_finished"), None)
+    blocked = next((payload for kind, payload in payloads if kind == "campaign_blocked"), None)
+    settled = {
+        payload.get("call_id"): payload.get("result", {})
+        for kind, payload in payloads
+        if kind == "worker_settled"
+    }
+    intents = [payload for kind, payload in payloads if kind == "dispatch_intent"]
+    calls = []
+    total_usage = {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0}
+    usage_complete = True
+    total_elapsed = 0.0
+    for intent in intents:
+        result = settled.get(intent["call_id"])
+        usage = result.get("usage") if isinstance(result, dict) else None
+        usage_known = (
+            isinstance(usage, dict)
+            and all(type(usage.get(key)) is int and usage[key] > 0 for key in ("input_tokens", "output_tokens"))
+            and type(usage.get("cached_input_tokens", 0)) is int
+            and usage.get("cached_input_tokens", 0) >= 0
+        )
+        if usage_known:
+            for key in total_usage:
+                total_usage[key] += int(usage.get(key, 0))
+        else:
+            usage_complete = False
+        if isinstance(result, dict) and isinstance(result.get("elapsed_seconds"), (int, float)):
+            total_elapsed += float(result["elapsed_seconds"])
+        calls.append(
+            {
+                "call_id": intent["call_id"],
+                "agent_hash": intent.get("agent_hash"),
+                "model": intent.get("model"),
+                "reasoning_effort": intent.get("reasoning_effort"),
+                "request_sha256": intent.get("request_sha256"),
+                "status": None if result is None else result.get("status"),
+                "usage": usage,
+                "usage_known": usage_known,
+                "elapsed_seconds": None if result is None else result.get("elapsed_seconds"),
+                "settled": result is not None,
+            }
+        )
+    final_hash = None if finished is None else finished.get("final_agent_hash")
+    final_usage = {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0}
+    for intent in intents:
+        if final_hash is None or intent.get("agent_hash") != final_hash:
+            continue
+        result = settled.get(intent["call_id"], {})
+        usage = result.get("usage") if isinstance(result, dict) else None
+        if isinstance(usage, dict) and all(
+            type(usage.get(key, 0)) is int and usage.get(key, 0) >= 0 for key in final_usage
+        ):
+            for key in final_usage:
+                final_usage[key] += int(usage.get(key, 0))
+
+    p0 = {}
+    for kind, payload in payloads:
+        if kind != "policy_evaluated" or not str(payload.get("event_id", "")).startswith("p0:"):
+            continue
+        metrics = payload["result"].get("metrics")
+        metric_keys = (
+            "initial_equity", "final_equity", "total_return", "cagr", "max_drawdown",
+            "closed_trade_count", "win_rate", "realized_pnl", "unrealized_pnl",
+            "mean_exposure", "turnover", "friction_costs",
+        )
+        p0[payload["event_id"]] = {
+            "status": payload["result"].get("status"),
+            "start": payload["result"].get("start"),
+            "end": payload["result"].get("end"),
+            "incomplete_date": payload["result"].get("incomplete_date"),
+            "incomplete_reason": payload["result"].get("incomplete_reason"),
+            "missing_observation": payload["result"].get("missing_observation"),
+            "last_valuation_date": payload["result"].get("last_valuation_date"),
+            "metrics": None if not isinstance(metrics, dict) else {key: metrics.get(key) for key in metric_keys},
+        }
+    proposal_receipts = []
+    for kind, payload in payloads:
+        if kind != "proposal_evaluated":
+            continue
+        receipt = payload["receipt"]
+        proposal_receipts.append(
+            {
+                **_proposal_summary(receipt, int(str(receipt["evidence_id"]).rsplit(":", 1)[-1])),
+                "call_id": receipt.get("call_id"),
+                "agent_hash": receipt.get("agent_hash"),
+                "usage": receipt.get("usage"),
+            }
+        )
+    decisions = [payload for kind, payload in payloads if kind == "generation_decision"]
+    revisions = [payload["revision"] for kind, payload in payloads if kind == "agent_revision"]
+    audit = next((payload for kind, payload in payloads if kind == "audit_decision"), None)
+    sequential = []
+    for kind, payload in payloads:
+        if kind == "sequential_proposal":
+            receipt = payload["receipt"]
+            sequential.append(
+                {
+                    **_proposal_summary(receipt, int(receipt["call_id"].rsplit(":", 1)[-1])),
+                    "call_id": receipt.get("call_id"),
+                    "agent_hash": receipt.get("agent_hash"),
+                    "parent_policy_hash": receipt.get("parent_policy_hash"),
+                    "sequential_feedback_sha256": receipt.get("sequential_feedback_sha256"),
+                    "usage": receipt.get("usage"),
+                }
+            )
+    unsettled = [intent["call_id"] for intent in intents if intent["call_id"] not in settled]
+    failed_calls = [
+        call
+        for call in calls
+        if call["status"] in {"worker_failed", "timeout", "unexpected_event"}
+        or not call["usage_known"]
+    ]
+    if finished:
+        status = "complete"
+    elif blocked:
+        status = blocked.get("status", "blocked")
+    elif unsettled:
+        status = "uncertain_dispatch"
+        blocked = {"reason": "unsettled_dispatch_intents", "call_ids": unsettled}
+    elif failed_calls:
+        status = "blocked_worker"
+        blocked = {"reason": "worker_or_usage_failure", "calls": failed_calls}
+    else:
+        status = "in_progress"
+    runtime_preflight = next((payload for kind, payload in payloads if kind == "runtime_preflight"), None)
+    genuine = bool(
+        identity.get("worker_kind") == "codex_cli"
+        and any(
+            call["settled"]
+            and call["status"] in {"complete", "malformed_response", "response_too_large"}
+            and isinstance(call["usage"], dict)
+            for call in calls
+        )
+    )
+    if genuine:
+        evidence_origin = "genuine_codex_inference"
+    elif not intents:
+        evidence_origin = "no_model_calls"
+    elif identity.get("worker_kind") == "scripted_worker":
+        evidence_origin = "scripted_worker"
+    else:
+        evidence_origin = "incomplete_inference"
+    retrospective = (
+        identity.get("data_bundle_kind") == "price_volume_complete_bar_subset_v1"
+        or identity.get("input_hashes", {}).get("bundle_manifest.json")
+        == "0444e4f64dcffe1e74d0d8c18ce4a36ad0edd905ca63370399071558f93c93dc"
+    )
+    universe_interpretation = (
+        "Retrospectively filtered universe: ticker inclusion uses bar availability through the full period."
+        if retrospective else None
+    )
+    return {
+        "schema_version": 1,
+        "status": status,
+        "campaign_identity": identity,
+        "input_hashes": identity.get("input_hashes", {}),
+        "source_hashes": identity.get("source_hashes", {}),
+        "p0_preflight": {
+            "complete": len(p0) == len(PANEL_RANGES) * 2 and all(item["status"] == "complete" for item in p0.values()),
+            "receipts": p0,
+            "required_receipt_count": len(PANEL_RANGES) * 2,
+        },
+        "dispatch_count": len(intents),
+        "dispatch_limit": NORMAL_DISPATCH_BUDGET,
+        "hard_dispatch_ceiling": HARD_DISPATCH_LIMIT,
+        "calls": calls,
+        "optimization_usage": total_usage if usage_complete else None,
+        "usage_complete": usage_complete,
+        "recorded_usage_subtotal": total_usage,
+        "universe_interpretation": universe_interpretation,
+        "optimization_elapsed_seconds": total_elapsed,
+        "final_agent_hash": final_hash,
+        "final_agent_marginal_usage": final_usage if finished and usage_complete else None,
+        "generation_decisions": decisions,
+        "agent_revisions": revisions,
+        "proposal_receipts": proposal_receipts,
+        "audit_decision": audit,
+        "runtime_preflight": runtime_preflight,
+        "sequential_proposals": sequential,
+        "genuine_model_outputs": genuine,
+        "evidence_origin": evidence_origin,
+        "software_path_completed": bool(finished),
+        "agent_improvement_observed_on_audit": (
+            None if audit is None or audit.get("score_gain") is None
+            else bool(audit.get("agent_improvement_observed_on_audit")) if genuine else False
+        ),
+        "historical_strategy_gain": "not_established",
+        "financial_optimization_improvement": "not_established",
+        "economic_validity": "not_established",
+        "promotion": "not_evaluated",
+        "blocked_reason": None if blocked is None else blocked,
+        "raw_evidence": "events.sqlite3",
+    }
+
+
+def _write_campaign_report(campaign_dir: Path, report: dict[str, Any]) -> None:
+    directory = Path(campaign_dir)
+    report_path = directory / "report.json"
+    temporary = directory / ".report.json.tmp"
+    temporary.write_bytes(canonical_json_bytes(report))
+    os.replace(temporary, report_path)
+    usage = report["optimization_usage"]
+    audit_improvement = report["agent_improvement_observed_on_audit"]
+    lines = [
+        "# Recursive Agent Optimization M1 campaign",
+        "",
+        f"- Status: `{report['status']}`",
+        f"- Genuine model outputs: `{str(report['genuine_model_outputs']).lower()}`",
+        f"- Durable dispatches: {report['dispatch_count']} / {report['dispatch_limit']}",
+        f"- Input tokens: {usage['input_tokens'] if usage is not None else 'unknown'}",
+        f"- Cached input tokens: {usage['cached_input_tokens'] if usage is not None else 'unknown'}",
+        f"- Output tokens: {usage['output_tokens'] if usage is not None else 'unknown'}",
+        f"- Final agent hash: `{report['final_agent_hash'] or 'not established'}`",
+        f"- Audit improvement observed: `{str(audit_improvement).lower() if audit_improvement is not None else 'not evaluated'}`",
+        f"- P0 complete: `{str(report['p0_preflight']['complete']).lower()}`",
+        "- Historical strategy gain/economic validity: not established",
+        "",
+        "See `events.sqlite3` for append-only requests, responses, receipts and usage.",
+    ]
+    if report.get("universe_interpretation"):
+        lines.insert(2, f"- Universe: {report['universe_interpretation']}")
+    if not report["usage_complete"]:
+        lines.insert(3, f"- Recorded usage subtotal only: {report['recorded_usage_subtotal']}; total usage is unknown.")
+    summary_path = directory / "report.md"
+    summary_tmp = directory / ".report.md.tmp"
+    summary_tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(summary_tmp, summary_path)

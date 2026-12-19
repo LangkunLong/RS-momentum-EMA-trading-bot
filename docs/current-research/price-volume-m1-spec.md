@@ -32,9 +32,9 @@ An agent version contains `instruction`, `research_notes`, `parent_agent_hash`, 
 
 ## Source and existing inputs
 
-The active M1 implementation started from `663a872facf170a7337b515f9c47fc5362bf5194` (scheduler PR165) in an isolated checkout. It is a pinned implementation baseline, not a claim that this is the latest main revision. Preserve existing checkouts and inspect applicable instructions before editing.
+Repository: `C:/Projects/trading_bot/RS-momentum-EMA-trading-bot`. Start an isolated checkout at locally available commit `663a872facf170a7337b515f9c47fc5362bf5194` (October 8, scheduler PR165). Current main checkout `f15d3db...` is older. This is a known local baseline, not a claim of latest remote main. Inspect that checkout's applicable instructions before editing. Do not reset an existing checkout. Managed worktree creation is preferred; setup must stop visibly if the repository cannot provide a normal writable isolated checkout.
 
-Existing local data root: `.artifacts/data/development-sp500-v2` in the original source checkout. This ignored dataset is not included in Git; use its existing location and do not download a replacement.
+Data root: `C:/Projects/trading_bot/RS-momentum-EMA-trading-bot/.artifacts/data/development-sp500-v2`.
 
 | Input | Use |
 |---|---|
@@ -122,3 +122,38 @@ One append-only SQLite event table stores campaign identity, proposals, actual r
 M1 is complete when deterministic tests establish correct causal evaluation and actual recursive state use, and a real bounded campaign produces honest lineage, baseline/final scores, all policy receipts and cost/blocker records. Software completion does not require profitable trading or a forced accepted revision. Distinguish `loop_operational`, `agent_improvement_observed_on_audit`, and `historical_strategy_gain`; none implies future profit.
 
 If the final agent improves on held-back evaluation, advance to shadow observation on the existing market feed with the same frozen evaluator and controls. If it does not, inspect whether the bottleneck is evidence, the mutable agent surface, or the strategy grammar before spending more. Do not restore V5 complexity by default. Continuous scheduling, broker execution, arbitrary code/evaluator rewriting, weight training, new datasets/fundamentals, memory services and agent teams are outside this first proof.
+
+## Input amendment: complete-bar subset (2026-12-18)
+
+This approved amendment supersedes only the data-root and result-interpretation clauses above. The M1 evaluator, controller, experiment protocol, and all other contract terms remain fixed.
+
+### Frozen source and derived input
+
+Source bundle (read-only): `C:/Projects/trading_bot/RS-momentum-EMA-trading-bot/.artifacts/data/development-sp500-v2`.
+
+| Source file | SHA-256 |
+|---|---|
+| `bundle_manifest.json` | `3c9edd0158dcb93f9de5edbfcf6f281dd8b25bcdd1ded6ad21473af5fd37be7c` |
+| `pit_bundle.sqlite3` | `cf729b47d762ae86287bb8a87c28a1664e7475c74ef1aca736fbc240111349de` |
+| `prices_provenance.json` | `97dad8197d1fcc0d7a8cedb1a0bc13b76d7169b56a8b9c0a0e836c0a25c4f8a2` |
+| `pit_price_identity_map.csv` | `011d2e2871bcddc176c52408b5982e83c6eca3314be6b2fcc56f4b045d383634` |
+| `prices.csv` | `ed3066a3321c9b0c94abc796c78a5be59ca4580b98e09b06c6ae3e9083e43cd4` |
+| `verification-stdout.json` | `e3fcce2549fd1e46b5344021bff7c1d008c387e078762849a1a38ee1a07bce20` |
+
+Authoritative derived bundle: `C:/Users/llong/Documents/Codex/2026-12-18/kickoff-unblock-m1-with-a-complete/outputs/complete-bar-sp500-2020-2025-v2/`. Its SQLite SHA-256 is `8f93b9047ba99bce190b8c9a7746828db54d5d175f0f8887f38daf2db2a87f0d`. Its manifest, provenance, identity map, exported CSV, ticker-decision report, and builder hashes are recorded in `complete_bar_build_receipt.json` and in the manifest. The v1 directory is an intermediate produced before the CLI-path fix; use v2 only.
+
+### Deterministic selection rule
+
+Freeze the original SPY sessions from the first available session, 2020-01-02, through 2025-12-31 inclusive: 1,508 sessions including warmup. For every tradable ticker from point-in-time membership, require exactly one bar for each session. Apply the evaluator's existing finite/structural validity definition: finite OHLCV; positive OHLC; nonnegative volume; high at least the open, low, and close; low at most the open, high, and close. Zero volume alone does not exclude a ticker. Exclude the entire ticker at its earliest required session with a missing bar, duplicate bar, non-finite/non-numeric OHLCV value, or structurally invalid bar. Keep SPY, QQQ, and IWM as references and validate their complete structurally valid coverage.
+
+The builder does not inspect returns or P0 outcomes. It preserves retained SQLite price observations and retained membership events, carries identity chains relevant to retained symbols and the original source warnings, and does not stitch symbols or create settlement prices. The manifest/metadata/provenance and exported price CSV describe the derived rows. This run independently reproduced **529 retained tradable tickers, 77 exclusions (all first-failure reason `missing_bar`), and 1,508/1,508 complete reference bars for SPY, QQQ, and IWM**. Per-ticker first failure dates/reasons are recorded in the manifest and `complete_bar_ticker_decisions.csv`.
+
+### Verification and interpretation
+
+P0 was evaluated without model dispatch on all unchanged windows—development 2021-01-04–2022-12-30, selection 2023-01-03–2024-12-31, audit 2025-01-02–2025-12-31, and full 2021-01-04–2025-12-31—under the unchanged base and stress scenarios. All eight receipts completed; they are separate from the original blocked campaign in `outputs/p0-complete-bar-preflight-v2/p0_receipts.json` (SHA-256 `3a0fea3db8b7fdf0fb19305dfc48f6ae7b74f7fa35f2389f437c8f05b106274b`).
+
+Label any later results as applying to a **retrospectively filtered universe**: universe selection uses availability across the entire period through December 31, 2025. Audit outcomes remain unavailable to agent revision. Do not change dates, identity handling, strategy rules, or this filter again. The original campaign's blocked receipts and journal are preserved, still showing zero model dispatches.
+
+The current implementation used for the P0 receipt is commit `617f7a221f4e647ff943baa14606df186c4f869b` on `codex/recursive-agent-m1`; evaluator SHA-256 `7902cc7cf69ed8b56cbac3f1ac013fbcd2f800297fbcc600adbfc6b3ec281a86`, controller SHA-256 `64d311b7097c517d4a94501811d95cceaaf85199a0f4f82a8c6bf9772eb518f9`. The additive dataset builder SHA-256 is `b0ebdbad5a03e9378046806a51d7f81f724e141151ec5c7f9343c58937192287`; its focused test SHA-256 is `eea60033065cb9edf47a28615b73a77169097e686e8688f4d7deda04350a91e9`. The builder, research, and agent tests passed (36 tests); Ruff and `py_compile` passed. Runtime/check details and all source hashes are in `outputs/m1-complete-bar-approval-handoff.md`.
+
+Manager and designated reviewer approval of the amended input and integrated implementation is required before any model call. The existing prior reviewer verdict applies to an earlier source snapshot; no approval for commit `617f7a2` or for inference is implied by the completed P0 check.
