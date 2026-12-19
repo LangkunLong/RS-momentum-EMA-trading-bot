@@ -369,15 +369,18 @@ def _parse_worker_jsonl(stdout: bytes) -> dict[str, Any]:
         if not isinstance(event, dict) or not isinstance(event.get("type"), str):
             raise InvalidWorkerOutput("worker emitted an invalid JSONL event")
         event_type = event["type"]
-        if event_type not in ALLOWED_WORKER_EVENTS:
+        if event_type in {"turn.failed", "error"}:
             unexpected.append(event_type)
-            if event_type in {"turn.failed", "error"} and len(failure_events) < 4:
-                usage_unknown = True
+            usage_unknown = True
+            if len(failure_events) < 4:
                 failure_events.append({
                     "type": event_type,
                     "raw_event": raw_line[:8192].decode("utf-8", errors="ignore"),
                     "truncated": len(raw_line) > 8192,
                 })
+            continue
+        if event_type not in ALLOWED_WORKER_EVENTS:
+            unexpected.append(event_type)
             continue
         item = event.get("item")
         if isinstance(item, dict):

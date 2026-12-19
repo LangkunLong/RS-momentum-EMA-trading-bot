@@ -535,6 +535,20 @@ def test_failed_turn_diagnostics_are_retained_and_bounded():
     assert len(result["failure_events"][0]["raw_event"].encode()) <= 8192
 
 
+def test_top_level_error_cannot_be_hidden_by_a_later_metered_completion():
+    error = {"type": "error", "message": "saved top-level failure detail"}
+    events = b"\n".join((
+        json.dumps(error).encode(),
+        json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "{}"}}).encode(),
+        json.dumps({"type": "turn.completed", "usage": _usage()}).encode(),
+    ))
+    result = agents._parse_worker_jsonl(events)
+    assert result["status"] == "unexpected_event"
+    assert result["usage"] is None
+    assert result["unexpected_events"] == ["error"]
+    assert json.loads(result["failure_events"][0]["raw_event"]) == error
+
+
 def test_report_marks_unknown_usage_unevaluated_audit_and_retrospective_scope(tmp_path):
     output = tmp_path / "unknown-usage"
     identity = {"worker_kind": "codex_cli", "input_hashes": {"bundle_manifest.json": "0444e4f64dcffe1e74d0d8c18ce4a36ad0edd905ca63370399071558f93c93dc"}}
