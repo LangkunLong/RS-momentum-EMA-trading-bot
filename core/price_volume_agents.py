@@ -402,6 +402,8 @@ def _parse_worker_jsonl(stdout: bytes) -> dict[str, Any]:
                         usage["output_tokens"] += raw_output
                 else:
                     usage_unknown = True
+            else:
+                usage_unknown = True
     if usage_unknown:
         usage = None
     if unexpected:
@@ -1151,7 +1153,12 @@ def _revision_call(
 
 def _campaign_source_hashes() -> dict[str, str]:
     root = Path(__file__).resolve().parents[1]
-    names = ("core/price_volume_research.py", "core/price_volume_agents.py", "price_volume_research.py")
+    names = (
+        "core/price_volume_research.py",
+        "core/price_volume_agents.py",
+        "core/backtest_fills.py",
+        "price_volume_research.py",
+    )
     return {name: file_hash(root / name) for name in names if (root / name).is_file()}
 
 
@@ -1428,6 +1435,25 @@ def run_campaign(
             runtime=actual_runtime,
             worker=worker,
         )
+        if not selection["all_comparable"]:
+            _event_once(
+                journal,
+                "campaign_blocked",
+                "a0-selection-incomplete",
+                {
+                    "status": "blocked_incomplete_a0_selection",
+                    "agent_hash": agent_hash(BASELINE_AGENT),
+                    "research_score": selection["research_score"],
+                    "incomparable_proposals": [
+                        {"call_id": item["call_id"], "reason": item["utility"].get("reason")}
+                        for item in selection["proposals"]
+                        if not item["utility"].get("comparable")
+                    ],
+                },
+            )
+            report = campaign_report(Path(campaign_dir))
+            _write_campaign_report(Path(campaign_dir), report)
+            return report
         active_agent = BASELINE_AGENT
         active_record = {"development": [development], "selection": selection}
         active_verdict: dict[str, Any] = {"decision": "reference_A0", "generation": None}

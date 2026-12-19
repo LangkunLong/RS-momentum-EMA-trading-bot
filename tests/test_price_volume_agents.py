@@ -201,6 +201,17 @@ def test_jsonl_parser_distinguishes_metered_bad_json_and_tool_events():
     )
     assert agents._parse_worker_jsonl(zero_usage)["usage"] is None
 
+    missing_second_usage = b"\n".join(
+        (
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "cached_input_tokens": 2, "output_tokens": 3}}).encode(),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "{}"}}).encode(),
+            json.dumps({"type": "turn.completed"}).encode(),
+        )
+    )
+    parsed_missing = agents._parse_worker_jsonl(missing_second_usage)
+    assert parsed_missing["status"] == "complete"
+    assert parsed_missing["usage"] is None
+
 
 def test_dispatch_replay_does_not_repeat_settled_work_and_uncertain_intent_blocks(tmp_path):
     journal = agents.CampaignJournal(tmp_path / "settled", create_identity={"test": 1})
@@ -340,6 +351,80 @@ def test_incomplete_p0_blocks_worker_before_any_dispatch(
     assert report["genuine_model_outputs"] is False
     assert calls == []
     assert report["blocked_reason"]["incomplete_receipts"]
+
+
+def test_incomplete_a0_selection_blocks_self_revision_and_later_calls(
+    synthetic_research_bundle: Path, tmp_path: Path, monkeypatch
+):
+    real_evaluator = agents.evaluate_policy
+
+    def incomplete_candidate_selection(data, policy, *, start, end, friction_scenario):
+        if start == "2023-01-03" and policy != PolicySpec():
+            return {
+                "status": "incomplete",
+                "start": start,
+                "end": end,
+                "incomplete_date": "2024-03-15",
+                "incomplete_reason": "missing_or_invalid_held_symbol_bar",
+                "metrics": None,
+                "coverage_warnings": {},
+            }
+        return real_evaluator(
+            data, policy, start=start, end=end, friction_scenario=friction_scenario
+        )
+
+    monkeypatch.setattr(agents, "evaluate_policy", incomplete_candidate_selection)
+    calls = []
+
+    def worker(agent, request, *, runtime, worker_dir):
+        calls.append((agents.agent_hash(agent), request))
+        return _scripted_worker(agent, request, runtime=runtime, worker_dir=worker_dir)
+
+    output = tmp_path / "campaign-a0-selection-incomplete"
+    report = agents.run_campaign(
+        output, data_root=synthetic_research_bundle, worker=worker,
+        runtime=_test_runtime(tmp_path),
+    )
+
+    assert report["status"] == "blocked_incomplete_a0_selection"
+    assert report["dispatch_count"] == 4
+    assert len(calls) == 4
+    assert all(request["phase"] == "research" for _, request in calls)
+    assert not any(request["phase"] == "self_revision" for _, request in calls)
+    assert report["blocked_reason"]["incomparable_proposals"]
+
+
+def test_resume_identity_includes_fill_primitive_hash(
+    synthetic_research_bundle: Path, tmp_path: Path, monkeypatch
+):
+    from core.price_volume_research import load_existing_data
+
+    fill_path = Path(__file__).resolve().parents[1] / "core" / "backtest_fills.py"
+    source_hashes = agents._campaign_source_hashes()
+    assert source_hashes["core/backtest_fills.py"] == agents.file_hash(fill_path)
+
+    data = load_existing_data(synthetic_research_bundle)
+    identity = json.loads(agents.canonical_json_bytes(agents._campaign_identity(synthetic_research_bundle, data)))
+    identity["codex_executable"] = "injected-worker"
+    identity["worker_kind"] = "scripted_worker"
+    output = tmp_path / "campaign-fill-hash-identity"
+    agents.CampaignJournal(output, create_identity=identity)
+
+    changed = dict(source_hashes)
+    changed["core/backtest_fills.py"] = "0" * 64
+    monkeypatch.setattr(agents, "_campaign_source_hashes", lambda: changed)
+    called = []
+
+    def forbidden_worker(*args, **kwargs):
+        called.append(True)
+        pytest.fail("changed evaluator dependency must block before dispatch")
+
+    with pytest.raises(agents.CampaignBlocked, match="identity changed"):
+        agents.run_campaign(
+            output, data_root=synthetic_research_bundle, worker=forbidden_worker,
+            runtime=_test_runtime(tmp_path),
+        )
+    assert called == []
 
 
 def test_accepted_revisions_bind_to_later_research_and_self_revision(
