@@ -518,3 +518,66 @@ def test_accepted_revisions_bind_to_later_research_and_self_revision(
     assert feedback is not None
     assert feedback["valid"] is True
     assert feedback["scenario_metrics"]["base"]["cagr"] is not None
+
+
+def test_failed_turn_diagnostics_are_retained_and_bounded():
+    event = {"type": "turn.failed", "error": {"message": "saved failure detail"}}
+    result = agents._parse_worker_jsonl(json.dumps(event).encode())
+    assert result["status"] == "unexpected_event"
+    assert result["usage"] is None
+    assert json.loads(result["failure_events"][0]["raw_event"]) == event
+    previous_metered_turn = json.dumps({"type": "turn.completed", "usage": _usage()}).encode()
+    result = agents._parse_worker_jsonl(previous_metered_turn + b"\n" + json.dumps(event).encode())
+    assert result["usage"] is None
+    oversized = {"type": "turn.failed", "error": {"message": "x" * 20000}}
+    result = agents._parse_worker_jsonl(json.dumps(oversized).encode())
+    assert result["failure_events"][0]["truncated"] is True
+    assert len(result["failure_events"][0]["raw_event"].encode()) <= 8192
+
+
+def test_report_marks_unknown_usage_unevaluated_audit_and_retrospective_scope(tmp_path):
+    output = tmp_path / "unknown-usage"
+    identity = {"worker_kind": "codex_cli", "input_hashes": {"bundle_manifest.json": "0444e4f64dcffe1e74d0d8c18ce4a36ad0edd905ca63370399071558f93c93dc"}}
+    journal = agents.CampaignJournal(output, create_identity=identity)
+    journal.append("dispatch_intent", {"call_id": "known"})
+    journal.append("worker_settled", {"call_id": "known", "result": {"status": "complete", "usage": _usage()}})
+    journal.append("dispatch_intent", {"call_id": "unknown"})
+    journal.append("worker_settled", {"call_id": "unknown", "result": {"status": "unexpected_event", "usage": None}})
+    report = agents.campaign_report(output)
+    assert report["optimization_usage"] is None
+    assert report["recorded_usage_subtotal"] == _usage()
+    assert report["usage_complete"] is False
+    assert report["agent_improvement_observed_on_audit"] is None
+    assert "retrospectively filtered" in report["universe_interpretation"].lower()
+    agents._write_campaign_report(output, report)
+    summary = (output / "report.md").read_text(encoding="utf-8").lower()
+    assert "unknown" in summary and "not evaluated" in summary
+    assert "retrospectively filtered" in summary
+
+
+def test_report_preserves_known_usage_and_zero_dispatch_semantics(tmp_path):
+    output = tmp_path / "known-usage"
+    journal = agents.CampaignJournal(output, create_identity={"worker_kind": "codex_cli"})
+    initial = agents.campaign_report(output)
+    assert initial["usage_complete"] is True
+    assert initial["optimization_usage"] == {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0}
+    journal.append("dispatch_intent", {"call_id": "known"})
+    journal.append("worker_settled", {"call_id": "known", "result": {"status": "complete", "usage": _usage()}})
+    report = agents.campaign_report(output)
+    assert report["usage_complete"] is True
+    assert report["optimization_usage"] == _usage()
+    assert report["agent_improvement_observed_on_audit"] is None
+    journal.append("dispatch_intent", {"call_id": "unsettled"})
+    assert agents.campaign_report(output)["optimization_usage"] is None
+
+
+def test_invalid_usage_and_incomparable_audit_are_not_presented_as_complete(tmp_path):
+    output = tmp_path / "invalid-usage"
+    journal = agents.CampaignJournal(output, create_identity={"worker_kind": "codex_cli"})
+    journal.append("dispatch_intent", {"call_id": "invalid"})
+    journal.append("worker_settled", {"call_id": "invalid", "result": {"status": "complete", "usage": {"input_tokens": 1}}})
+    journal.append("audit_decision", {"reason": "incomplete_or_incomparable_selection", "score_gain": None})
+    report = agents.campaign_report(output)
+    assert report["status"] == "blocked_worker"
+    assert report["optimization_usage"] is None
+    assert report["agent_improvement_observed_on_audit"] is None

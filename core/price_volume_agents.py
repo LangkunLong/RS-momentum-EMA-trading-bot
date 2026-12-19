@@ -358,6 +358,7 @@ def _parse_worker_jsonl(stdout: bytes) -> dict[str, Any]:
     usage: dict[str, int] | None = None
     usage_unknown = False
     unexpected: list[str] = []
+    failure_events: list[dict[str, Any]] = []
     for raw_line in stdout.splitlines():
         if not raw_line.strip():
             continue
@@ -370,6 +371,13 @@ def _parse_worker_jsonl(stdout: bytes) -> dict[str, Any]:
         event_type = event["type"]
         if event_type not in ALLOWED_WORKER_EVENTS:
             unexpected.append(event_type)
+            if event_type in {"turn.failed", "error"} and len(failure_events) < 4:
+                usage_unknown = True
+                failure_events.append({
+                    "type": event_type,
+                    "raw_event": raw_line[:8192].decode("utf-8", errors="ignore"),
+                    "truncated": len(raw_line) > 8192,
+                })
             continue
         item = event.get("item")
         if isinstance(item, dict):
@@ -407,7 +415,8 @@ def _parse_worker_jsonl(stdout: bytes) -> dict[str, Any]:
     if usage_unknown:
         usage = None
     if unexpected:
-        return {"status": "unexpected_event", "usage": usage, "unexpected_events": unexpected}
+        return {"status": "unexpected_event", "usage": usage, "unexpected_events": unexpected,
+                "failure_events": failure_events}
     if final_text is None:
         return {"status": "missing_final_message", "usage": usage}
     if len(final_text.encode("utf-8")) > MAX_RESPONSE_BYTES:
@@ -1167,6 +1176,7 @@ def _campaign_identity(data_root: Path, data: dict[str, Any]) -> dict[str, Any]:
         "schema_version": 1,
         "data_root": str(Path(data_root).resolve()),
         "input_hashes": dict(data.get("input_hashes", {})),
+        "data_bundle_kind": data.get("metadata", {}).get("bundle_kind"),
         "source_hashes": _campaign_source_hashes(),
         "python_version": __import__("sys").version.split()[0],
         "pandas_version": __import__("pandas").__version__,
@@ -1637,13 +1647,22 @@ def campaign_report(campaign_dir: Path) -> dict[str, Any]:
     intents = [payload for kind, payload in payloads if kind == "dispatch_intent"]
     calls = []
     total_usage = {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0}
+    usage_complete = True
     total_elapsed = 0.0
     for intent in intents:
         result = settled.get(intent["call_id"])
         usage = result.get("usage") if isinstance(result, dict) else None
-        if isinstance(usage, dict):
+        usage_known = (
+            isinstance(usage, dict)
+            and all(type(usage.get(key)) is int and usage[key] > 0 for key in ("input_tokens", "output_tokens"))
+            and type(usage.get("cached_input_tokens", 0)) is int
+            and usage.get("cached_input_tokens", 0) >= 0
+        )
+        if usage_known:
             for key in total_usage:
                 total_usage[key] += int(usage.get(key, 0))
+        else:
+            usage_complete = False
         if isinstance(result, dict) and isinstance(result.get("elapsed_seconds"), (int, float)):
             total_elapsed += float(result["elapsed_seconds"])
         calls.append(
@@ -1655,6 +1674,7 @@ def campaign_report(campaign_dir: Path) -> dict[str, Any]:
                 "request_sha256": intent.get("request_sha256"),
                 "status": None if result is None else result.get("status"),
                 "usage": usage,
+                "usage_known": usage_known,
                 "elapsed_seconds": None if result is None else result.get("elapsed_seconds"),
                 "settled": result is not None,
             }
@@ -1666,7 +1686,9 @@ def campaign_report(campaign_dir: Path) -> dict[str, Any]:
             continue
         result = settled.get(intent["call_id"], {})
         usage = result.get("usage") if isinstance(result, dict) else None
-        if isinstance(usage, dict):
+        if isinstance(usage, dict) and all(
+            type(usage.get(key, 0)) is int and usage.get(key, 0) >= 0 for key in final_usage
+        ):
             for key in final_usage:
                 final_usage[key] += int(usage.get(key, 0))
 
@@ -1725,7 +1747,7 @@ def campaign_report(campaign_dir: Path) -> dict[str, Any]:
         call
         for call in calls
         if call["status"] in {"worker_failed", "timeout", "unexpected_event"}
-        or not isinstance(call["usage"], dict)
+        or not call["usage_known"]
     ]
     if finished:
         status = "complete"
@@ -1757,6 +1779,15 @@ def campaign_report(campaign_dir: Path) -> dict[str, Any]:
         evidence_origin = "scripted_worker"
     else:
         evidence_origin = "incomplete_inference"
+    retrospective = (
+        identity.get("data_bundle_kind") == "price_volume_complete_bar_subset_v1"
+        or identity.get("input_hashes", {}).get("bundle_manifest.json")
+        == "0444e4f64dcffe1e74d0d8c18ce4a36ad0edd905ca63370399071558f93c93dc"
+    )
+    universe_interpretation = (
+        "Retrospectively filtered universe: ticker inclusion uses bar availability through the full period."
+        if retrospective else None
+    )
     return {
         "schema_version": 1,
         "status": status,
@@ -1772,10 +1803,13 @@ def campaign_report(campaign_dir: Path) -> dict[str, Any]:
         "dispatch_limit": NORMAL_DISPATCH_BUDGET,
         "hard_dispatch_ceiling": HARD_DISPATCH_LIMIT,
         "calls": calls,
-        "optimization_usage": total_usage,
+        "optimization_usage": total_usage if usage_complete else None,
+        "usage_complete": usage_complete,
+        "recorded_usage_subtotal": total_usage,
+        "universe_interpretation": universe_interpretation,
         "optimization_elapsed_seconds": total_elapsed,
         "final_agent_hash": final_hash,
-        "final_agent_marginal_usage": final_usage if finished else None,
+        "final_agent_marginal_usage": final_usage if finished and usage_complete else None,
         "generation_decisions": decisions,
         "agent_revisions": revisions,
         "proposal_receipts": proposal_receipts,
@@ -1786,7 +1820,8 @@ def campaign_report(campaign_dir: Path) -> dict[str, Any]:
         "evidence_origin": evidence_origin,
         "software_path_completed": bool(finished),
         "agent_improvement_observed_on_audit": (
-            bool(audit and audit.get("agent_improvement_observed_on_audit")) if genuine else False
+            None if audit is None or audit.get("score_gain") is None
+            else bool(audit.get("agent_improvement_observed_on_audit")) if genuine else False
         ),
         "historical_strategy_gain": "not_established",
         "financial_optimization_improvement": "not_established",
@@ -1803,22 +1838,28 @@ def _write_campaign_report(campaign_dir: Path, report: dict[str, Any]) -> None:
     temporary = directory / ".report.json.tmp"
     temporary.write_bytes(canonical_json_bytes(report))
     os.replace(temporary, report_path)
+    usage = report["optimization_usage"]
+    audit_improvement = report["agent_improvement_observed_on_audit"]
     lines = [
         "# Recursive Agent Optimization M1 campaign",
         "",
         f"- Status: `{report['status']}`",
         f"- Genuine model outputs: `{str(report['genuine_model_outputs']).lower()}`",
         f"- Durable dispatches: {report['dispatch_count']} / {report['dispatch_limit']}",
-        f"- Input tokens: {report['optimization_usage']['input_tokens']}",
-        f"- Cached input tokens: {report['optimization_usage']['cached_input_tokens']}",
-        f"- Output tokens: {report['optimization_usage']['output_tokens']}",
+        f"- Input tokens: {usage['input_tokens'] if usage is not None else 'unknown'}",
+        f"- Cached input tokens: {usage['cached_input_tokens'] if usage is not None else 'unknown'}",
+        f"- Output tokens: {usage['output_tokens'] if usage is not None else 'unknown'}",
         f"- Final agent hash: `{report['final_agent_hash'] or 'not established'}`",
-        f"- Audit improvement observed: `{str(report['agent_improvement_observed_on_audit']).lower()}`",
+        f"- Audit improvement observed: `{str(audit_improvement).lower() if audit_improvement is not None else 'not evaluated'}`",
         f"- P0 complete: `{str(report['p0_preflight']['complete']).lower()}`",
         "- Historical strategy gain/economic validity: not established",
         "",
         "See `events.sqlite3` for append-only requests, responses, receipts and usage.",
     ]
+    if report.get("universe_interpretation"):
+        lines.insert(2, f"- Universe: {report['universe_interpretation']}")
+    if not report["usage_complete"]:
+        lines.insert(3, f"- Recorded usage subtotal only: {report['recorded_usage_subtotal']}; total usage is unknown.")
     summary_path = directory / "report.md"
     summary_tmp = directory / ".report.md.tmp"
     summary_tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
