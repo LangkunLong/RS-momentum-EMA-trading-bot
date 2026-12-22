@@ -1,5 +1,7 @@
 # Operating the M1 research loop
 
+The [M1 closeout](m1-closeout.md) records the completed historical campaign, the researcher selection decision, and the reproduction evidence.
+
 ## Repository audit
 
 The starting revision was `a5951095451f194443bd4554f41d188883407975`, verified against GitHub's `main`. The canonical CANSLIM paper and historical paths are separate from M1. V5 introduced point-in-time data contracts, a versioned strategy interface, an isolated evaluator, native role feedback, and a separate provider/admission ledger. Its September development campaign reached preparation and then failed at the execution-context identity check before paid dispatch. In a later V5 two-round study, a primary dispatch claim was recorded, but the response and authoritative usage were unavailable. The first study also exposed a prospective price-unit error in the grant. Preserve the distinction between a reserved slot, an attempt, a metered response, and a completed evaluation. [V5 campaign handoff](../superpowers/handoffs/2026-09-09-pit-optimizer-v5/README.md) · [V5 incident closeout](../superpowers/handoffs/2026-09-23-v5-study-one-incident.md)
@@ -48,8 +50,10 @@ The live controller supports an OpenAI Responses snapshot with `OPENAI_API_KEY` 
 | `total_tokens` | Combined reservation ceiling across optimization and audit |
 | `input_usd_per_million`, `output_usd_per_million`, `total_usd` | Decimal strings. Use verified upper-bound standard-tier rates for the approved model |
 | `seconds_per_call`, `total_worker_seconds` | Positive integer bounds for model-call wall time and cumulative reservations. The per-call ceiling is at most 180 seconds |
+| `revision_generations` | Optional count from one to three. Three is the default. |
+| `prior_dispatch_intents` | Optional count of earlier dispatches charged against the same approval. The controller includes them in the intent and reservation ceilings. |
 
-The controller maintains a 27-intent protocol cap. It conservatively reserves the full input/output envelope, undiscounted cost and worker time for each intent. Reserve enough for 27 slots to finish the full protocol. The report preserves reservations, authoritative token usage where available, OpenRouter-reported costs, and a quote-based spend estimate. Provider billing should be verified independently. Locally, the fixed number of proposals and two scenarios bound the number of evaluations. No paid campaign is necessary to run the smoke demonstration.
+The controller maintains a 27-intent protocol cap. Reserve enough for 12 fixed slots plus five slots per approved revision generation. One revision generation needs 17 slots. The controller conservatively reserves the full input/output envelope, undiscounted cost, and worker time for each intent. The report preserves reservations, authoritative token usage where available, OpenRouter-reported costs, and a quote-based spend estimate. Provider billing should be verified independently. Locally, the fixed number of proposals and two scenarios bound the number of evaluations. No paid campaign is necessary to run the smoke demonstration.
 
 ## Evidence and acceptance
 

@@ -4,7 +4,7 @@
 
 The current focus is a small **price/volume research agent that improves its own research process** through measured experiments. Agents choose experiments and propose revisions; fixed baselines and evaluation measure the outcome. Use existing saved market data and existing feeds; no new historical data acquisition or fundamental signals are planned for this work.
 
-The M1 implementation is **in progress**, not a proven or deployed trading system. See the [current M1 design](docs/current-research/price-volume-m1-spec.md), [implementation plan](docs/current-research/price-volume-m1-implementation-plan.md), the [M1 operating guide](docs/current-research/m1-operation.md), and [tracking issue #168](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/168). Existing paper-trading code and its risk controls remain separate; no broker activity or promotion follows from this plan.
+**M1's operational research loop is complete.** A bounded Kimi K3.1 Pro campaign proposed, backtested, and refined experiments on the supplied historical data. The selection gate retained the original researcher. M1 ran in simulation, and evidence of researcher improvement remains a separate milestone. [M1 closeout and campaign evidence](docs/current-research/m1-closeout.md) · [Operating guide](docs/current-research/m1-operation.md) · [Design](docs/current-research/price-volume-m1-spec.md) · [Tracking issue #168](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/168)
 
 The sections below describe the **existing legacy CANSLIM implementation**, which still uses its configured fundamentals and paper-trading requirements. Those descriptions do not define M1's price/volume-only scope.
 
