@@ -1,6 +1,43 @@
-# Price/volume research
+# Adaptive Trading Research System
 
-This repository contains the M1 bounded historical research loop: a deterministic price/volume evaluator, a single research controller, model transports, and an append-only SQLite campaign journal. It performs historical simulation; it does not place broker orders. The frozen M1 selection and audit rules remain unchanged. The next research work is [diagnostic feedback and evidence-driven prompts](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/171) and [a GEPA feasibility comparison](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/172).
+An autonomous, continually adapting trading research system that learns from market observations, conducts controlled experiments, and improves both its trading strategies and its research methodology over time.
+
+## Project goal
+
+The ultimate objective is to operate on **newly arriving live market data**: identify changing market conditions, generate falsifiable hypotheses, evaluate candidate strategy changes, learn from both successes and failures, and improve the research process itself.
+
+Historical data is our reproducible experimental testbed for validating the research and recursive improvement system, not the final optimization target. The goal is to develop a research process that generalizes to new market conditions rather than a strategy optimized permanently for a past historical period.
+
+The trading bot is the first real-world application of a broader autonomous systems optimization initiative. We favor leveraging existing open-source tools, model-agnostic interfaces, and proven optimization techniques over duplicating existing frameworks. The [parent roadmap (#174)](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/174) is the source of truth for project objectives, milestones, and scope.
+
+## Target research loop
+
+1. Observe point-in-time market data and relevant historical experimental evidence.
+2. Formulate a concrete hypothesis and design a controlled experiment.
+3. Execute the experiment using an independently controlled evaluator.
+4. Analyze results, including failures, uncertainty, and actionable diagnostic feedback.
+5. Refine subsequent hypotheses and, when evidence supports it, improve the research policy.
+6. Independently validate candidate strategy changes against the incumbent before any promotion.
+7. Repeat as new market evidence becomes available, under explicit resource and risk constraints.
+
+## Roadmap
+
+| Milestone | Status |
+| --- | --- |
+| [#168: Establish a functioning research loop (M1)](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/168) | Operational; independent acceptance review pending |
+| [#171: Improve experimental diagnostics and evidence-driven research](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/171) | In progress |
+| [#172: Evaluate GEPA for researcher optimization](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/172) | Candidate experiment, not a commitment |
+| [#173: Simplify the active repository](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/173) | Cleanup merged |
+| Broader research capabilities and long-horizon context | Planned |
+| Forward-market research and continual adaptation | Planned |
+| Independently validated paper-trading integration | Planned |
+| Reusable optimization components and a second application | Planned, where justified by evidence |
+
+## Current implementation
+
+M1 is a working, bounded historical research loop: a deterministic price/volume evaluator, a single research controller, an approved OpenRouter model transport, and an append-only SQLite campaign journal. A real model-authored campaign demonstrated hypothesis generation, experimental evaluation, and feedback-informed refinement. The attempted revision of the research policy was rejected, so the original researcher (A0) remains the baseline. Sustained researcher self-improvement, live-market adaptation, and trading performance that generalizes have not yet been demonstrated.
+
+The current implementation performs historical simulation only; it does not place broker orders. Live-market observation, paper trading, strategy promotion, and any eventual live-capital deployment require separate validation and explicit approval. The frozen M1 selection and audit rules remain unchanged.
 
 The [M1 closeout](docs/current-research/m1-closeout.md) records what the historical campaign established and its limits. Its frozen campaign source is [`70d4b1d8d362ecc8c1178373b34faf3795407492`](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/tree/70d4b1d8d362ecc8c1178373b34faf3795407492); the retrospective complete-bar ticker selection limits conclusions about performance or researcher improvement. See the [operating guide](docs/current-research/m1-operation.md) for the chronology, contracts, approvals, and evidence requirements. The [design](docs/current-research/price-volume-m1-spec.md) and [implementation plan](docs/current-research/price-volume-m1-implementation-plan.md) are historical documents and may describe superseded arrangements.
 
@@ -49,4 +86,4 @@ Use `prepare` to create a separate pre-audit prefix; see the [operating guide](d
 - `scripts/`: complete-bar derivation and offline scripted demonstration.
 - `tests/`: synthetic fixtures and M1 evaluator, controller and dataset-builder tests.
 
-The pre-cleanup legacy source and tracked historical research are available at the [preserved snapshot](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/tree/archive/pre-cleanup-issue-173-9e6d6da). Git does not preserve external datasets or journals; their custody and backups must be verified separately.
+Git does not preserve external datasets or journals; their custody and backups must be verified separately. The frozen campaign source and historical tracked materials remain available in Git history.
