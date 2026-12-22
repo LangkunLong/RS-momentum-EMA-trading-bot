@@ -769,5 +769,11 @@ def test_complete_bar_bundle_can_run_as_labeled_retrospective_input(synthetic_re
     before = load_existing_data(prefix)
     after = load_existing_data(synthetic_research_bundle)
     assert retrospective_universe(before) and retrospective_universe(after)
+    journal_root = tmp_path / "historical-scripted"
+    agents.CampaignJournal(journal_root, create_identity={
+        "worker_kind": "scripted_worker",
+        "retrospective_universe": retrospective_universe(before),
+    })
+    assert agents.campaign_report(journal_root)["evidence_scope"] == "retrospective_engineering"
     assert max(before["bars"]["date"]) == "2024-12-31"
     assert research_prefix_digest(before, "2024-12-31") == research_prefix_digest(after, "2024-12-31")

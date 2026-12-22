@@ -2039,8 +2039,10 @@ def campaign_report(campaign_dir: Path) -> dict[str, Any]:
         "recorded_usage_subtotal": total_usage,
         "universe_interpretation": universe_interpretation,
         "evidence_scope": (
-            "retrospective_engineering" if retrospective else "historical_development"
-        ) if identity.get("worker_kind") != "scripted_worker" else "synthetic_engineering",
+            "retrospective_engineering" if retrospective else (
+                "synthetic_engineering" if identity.get("worker_kind") == "scripted_worker" else "historical_development"
+            )
+        ),
         "optimization_elapsed_seconds": total_elapsed,
         "final_agent_hash": final_hash,
         "final_agent_marginal_usage": final_usage if finished and usage_complete else None,
