@@ -563,6 +563,10 @@ def test_accepted_revisions_bind_to_later_research_and_self_revision(
     assert "audit" not in json.dumps(gen2_revision["request"], sort_keys=True).lower()
     seq_second = next(call for call in calls if call["request"]["phase"] == "sequential_research" and call["request"]["proposal_index"] == 2)
     feedback = seq_second["request"]["sequential_feedback"]
+    sequential_baseline = seq_second["request"]["evaluation_packet"]["p0_results"]
+    assert set(sequential_baseline) == {"base", "stress"}
+    assert all(result["status"] == "complete" and result["metrics"]["cagr"] is not None
+               for result in sequential_baseline.values())
     assert feedback is not None
     assert feedback["valid"] is True
     assert feedback["scenario_metrics"]["base"]["cagr"] is not None

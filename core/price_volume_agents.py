@@ -1366,7 +1366,7 @@ def _sequential_proposal(
                 panel_id="development",
                 panel=(start, end),
                 data=data,
-                p0_receipts=p0_receipts,
+                p0_receipts=p0_receipts["development"],
                 evidence_ids=evidence_ids,
             ),
             "allowed_parent_policy_hashes": list(available),
