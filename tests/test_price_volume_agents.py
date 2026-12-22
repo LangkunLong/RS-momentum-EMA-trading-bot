@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 import core.price_volume_agents as agents
-from core.price_volume_research import PolicySpec
+from core.price_volume_research import PolicySpec, prepare_research_prefix
 
 
 def _usage(input_tokens: int = 100, output_tokens: int = 25) -> dict[str, int]:
@@ -16,6 +16,29 @@ def _usage(input_tokens: int = 100, output_tokens: int = 25) -> dict[str, int]:
         "cached_input_tokens": 20,
         "output_tokens": output_tokens,
     }
+
+
+@pytest.fixture
+def research_data(synthetic_research_bundle, tmp_path):
+    prefix = tmp_path / "research-prefix"
+    prepare_research_prefix(synthetic_research_bundle, prefix, end="2024-12-31")
+    return prefix
+
+
+def _prediction(request, rationale="The proposed change should increase annualized return."):
+    prior = request.get("sequential_feedback")
+    return {
+        "rationale": rationale,
+        "metric": "cagr",
+        "direction": "increase",
+        "minimum_effect": 0.001,
+        "prior_verdict": None if prior is None else prior["hypothesis_outcome"]["verdict"],
+    }
+
+
+def _cited_evidence(request):
+    prior = request.get("sequential_feedback")
+    return request["evidence_ids"][:1] if prior is None else [prior["evidence_id"]]
 
 
 def _proposal(request: dict, *, parent_hash: str | None = None, parent_policy: PolicySpec | None = None) -> dict:
@@ -27,13 +50,18 @@ def _proposal(request: dict, *, parent_hash: str | None = None, parent_policy: P
     }
     current = agents.policy_primitive(parent)
     key = next(name for name, values in choices.items() if any(value != current[name] for value in values))
-    value = next(value for value in choices[key] if value != current[key])
+    measured = request.get("sequential_feedback")
+    prior_values = measured["policy"] if measured else None
+    value = next(
+        value for value in choices[key]
+        if value != current[key] and (prior_values is None or value != PolicySpec().breakout_sessions)
+    )
     return {
         "parent_policy_hash": parent_hash or agents.policy_hash(parent),
         "context_sha256": request["context_sha256"],
         "changes": {key: value},
-        "evidence_ids": request["evidence_ids"][:1],
-        "prediction": "The permitted change will improve measured utility.",
+        "evidence_ids": _cited_evidence(request),
+        "prediction": _prediction(request),
     }
 
 
@@ -279,7 +307,7 @@ def test_acceptance_requires_one_basis_point_complete_valid_and_token_bounded():
 
 
 def test_scripted_campaign_runs_fixed_call_budget_with_real_synthetic_evaluator(
-    synthetic_research_bundle: Path, tmp_path: Path
+    synthetic_research_bundle: Path, research_data: Path, tmp_path: Path
 ):
     calls = []
 
@@ -289,10 +317,23 @@ def test_scripted_campaign_runs_fixed_call_budget_with_real_synthetic_evaluator(
 
     output = tmp_path / "campaign-real-evaluator"
     report = agents.run_campaign(
-        output, data_root=synthetic_research_bundle, worker=worker, runtime=_test_runtime(tmp_path)
+        output, data_root=research_data, worker=worker, runtime=_test_runtime(tmp_path)
     )
 
+    assert report["status"] == "awaiting_audit"
+    assert report["dispatch_count"] == 23
+    assert report["audit_decision"] is None
+    assert not agents.CampaignJournal(output).read("audit_started")
+    report = agents.audit_campaign(
+        output, audit_data_root=synthetic_research_bundle, worker=worker, runtime=_test_runtime(tmp_path)
+    )
     assert report["status"] == "complete"
+    audit_packets = [
+        request for _, request in calls if request.get("panel_id") == "audit"
+    ]
+    assert len(audit_packets) == 4
+    assert all(request["evaluation_packet"]["panel_id"] == "development" for request in audit_packets)
+    assert all(request["evidence_ids"] == ["p0:development:base", "p0:development:stress"] for request in audit_packets)
     assert report["dispatch_count"] == agents.NORMAL_DISPATCH_BUDGET == 27
     assert report["genuine_model_outputs"] is False
     assert report["agent_improvement_observed_on_audit"] is False
@@ -303,9 +344,12 @@ def test_scripted_campaign_runs_fixed_call_budget_with_real_synthetic_evaluator(
     ]
 
     agents.run_campaign(
-        output, data_root=synthetic_research_bundle, worker=worker, runtime=_test_runtime(tmp_path)
+        output, data_root=research_data, worker=worker, runtime=_test_runtime(tmp_path)
     )
-    resumed = agents.campaign_report(output)
+    resumed = agents.audit_campaign(
+        output, audit_data_root=synthetic_research_bundle, worker=worker, runtime=_test_runtime(tmp_path)
+    )
+    assert resumed == report
     assert resumed["dispatch_count"] == 27
     assert len(calls) == 27
     assert (output / "events.sqlite3").is_file()
@@ -313,27 +357,27 @@ def test_scripted_campaign_runs_fixed_call_budget_with_real_synthetic_evaluator(
 
 
 def test_incomplete_p0_blocks_worker_before_any_dispatch(
-    synthetic_research_bundle: Path, tmp_path: Path, monkeypatch
+    synthetic_research_bundle: Path, research_data: Path, tmp_path: Path, monkeypatch
 ):
     real_evaluator = agents.evaluate_policy
 
-    def incomplete_audit(data, policy, *, start, end, friction_scenario):
-        if start == "2025-01-02":
+    def incomplete_reference(data, policy, *, start, end, friction_scenario):
+        if start == "2023-01-03":
             return {
                 "status": "incomplete",
                 "start": start,
                 "end": end,
-                "incomplete_date": "2025-08-28",
+                "incomplete_date": "2023-08-28",
                 "incomplete_reason": "missing_or_invalid_held_symbol_bar",
-                "missing_observation": {"ticker": "WBA", "date": "2025-08-28"},
-                "last_valuation_date": "2025-08-27",
+                "missing_observation": {"ticker": "WBA", "date": "2023-08-28"},
+                "last_valuation_date": "2023-08-27",
                 "metrics": None,
             }
         return real_evaluator(
             data, policy, start=start, end=end, friction_scenario=friction_scenario
         )
 
-    monkeypatch.setattr(agents, "evaluate_policy", incomplete_audit)
+    monkeypatch.setattr(agents, "evaluate_policy", incomplete_reference)
     calls = []
 
     def forbidden_worker(*args, **kwargs):
@@ -342,7 +386,7 @@ def test_incomplete_p0_blocks_worker_before_any_dispatch(
 
     output = tmp_path / "campaign-p0-blocked"
     report = agents.run_campaign(
-        output, data_root=synthetic_research_bundle, worker=forbidden_worker,
+        output, data_root=research_data, worker=forbidden_worker,
         runtime=_test_runtime(tmp_path),
     )
 
@@ -354,7 +398,7 @@ def test_incomplete_p0_blocks_worker_before_any_dispatch(
 
 
 def test_incomplete_a0_selection_blocks_self_revision_and_later_calls(
-    synthetic_research_bundle: Path, tmp_path: Path, monkeypatch
+    synthetic_research_bundle: Path, research_data: Path, tmp_path: Path, monkeypatch
 ):
     real_evaluator = agents.evaluate_policy
 
@@ -382,7 +426,7 @@ def test_incomplete_a0_selection_blocks_self_revision_and_later_calls(
 
     output = tmp_path / "campaign-a0-selection-incomplete"
     report = agents.run_campaign(
-        output, data_root=synthetic_research_bundle, worker=worker,
+        output, data_root=research_data, worker=worker,
         runtime=_test_runtime(tmp_path),
     )
 
@@ -395,7 +439,7 @@ def test_incomplete_a0_selection_blocks_self_revision_and_later_calls(
 
 
 def test_resume_identity_includes_fill_primitive_hash(
-    synthetic_research_bundle: Path, tmp_path: Path, monkeypatch
+    synthetic_research_bundle: Path, research_data: Path, tmp_path: Path, monkeypatch
 ):
     from core.price_volume_research import load_existing_data
 
@@ -403,8 +447,8 @@ def test_resume_identity_includes_fill_primitive_hash(
     source_hashes = agents._campaign_source_hashes()
     assert source_hashes["core/backtest_fills.py"] == agents.file_hash(fill_path)
 
-    data = load_existing_data(synthetic_research_bundle)
-    identity = json.loads(agents.canonical_json_bytes(agents._campaign_identity(synthetic_research_bundle, data)))
+    data = load_existing_data(research_data)
+    identity = json.loads(agents.canonical_json_bytes(agents._campaign_identity(research_data, data)))
     identity["codex_executable"] = "injected-worker"
     identity["worker_kind"] = "scripted_worker"
     output = tmp_path / "campaign-fill-hash-identity"
@@ -421,14 +465,14 @@ def test_resume_identity_includes_fill_primitive_hash(
 
     with pytest.raises(agents.CampaignBlocked, match="identity changed"):
         agents.run_campaign(
-            output, data_root=synthetic_research_bundle, worker=forbidden_worker,
+            output, data_root=research_data, worker=forbidden_worker,
             runtime=_test_runtime(tmp_path),
         )
     assert called == []
 
 
 def test_accepted_revisions_bind_to_later_research_and_self_revision(
-    synthetic_research_bundle: Path, tmp_path: Path, monkeypatch
+    synthetic_research_bundle: Path, research_data: Path, tmp_path: Path, monkeypatch
 ):
     monkeypatch.setattr(agents, "evaluate_policy", _fake_evaluation)
     calls = []
@@ -478,14 +522,18 @@ def test_accepted_revisions_bind_to_later_research_and_self_revision(
                 "parent_policy_hash": parent_hash,
                 "context_sha256": request["context_sha256"],
                 "changes": preferred,
-                "evidence_ids": request["evidence_ids"][:1],
-                "prediction": "The measured policy will improve utility.",
+                "evidence_ids": _cited_evidence(request),
+                "prediction": _prediction(request),
             }
         return {"status": "complete", "response": response, "usage": _usage()}
 
     output = tmp_path / "campaign-recursion"
     report = agents.run_campaign(
-        output, data_root=synthetic_research_bundle, worker=worker, runtime=_test_runtime(tmp_path)
+        output, data_root=research_data, worker=worker, runtime=_test_runtime(tmp_path)
+    )
+    assert report["status"] == "awaiting_audit"
+    report = agents.audit_campaign(
+        output, audit_data_root=synthetic_research_bundle, worker=worker, runtime=_test_runtime(tmp_path)
     )
     decisions = [
         event["payload"]
@@ -502,7 +550,7 @@ def test_accepted_revisions_bind_to_later_research_and_self_revision(
     assert "R1" in gen2_revision["agent"]["research_notes"]
     gen2_research = next(
         call for call in calls
-        if call["request"].get("generation") == 2
+        if call["agent"]["research_notes"] == "R2"
         and call["request"]["phase"] == "research"
         and call["request"]["panel_id"] == "development"
     )
@@ -595,3 +643,131 @@ def test_invalid_usage_and_incomparable_audit_are_not_presented_as_complete(tmp_
     assert report["status"] == "blocked_worker"
     assert report["optimization_usage"] is None
     assert report["agent_improvement_observed_on_audit"] is None
+
+
+def test_audit_requires_frozen_policy_before_loading_inputs(tmp_path, monkeypatch):
+    output = tmp_path / "unfrozen"
+    agents.CampaignJournal(output, create_identity={})
+    def unexpected_loader(*_args):
+        pytest.fail("audit data opened before freeze")
+    monkeypatch.setattr(agents, "load_existing_data", unexpected_loader)
+    with pytest.raises(agents.CampaignBlocked, match="before accessing audit"):
+        agents.audit_campaign(output, audit_data_root=tmp_path / "holdback")
+
+
+def test_follow_up_must_cite_previous_result_and_acknowledge_verdict():
+    context = {
+        "context_sha256": "a" * 64,
+        "hypothesis_contract": agents.HYPOTHESIS_CONTRACT,
+        "evidence_ids": ["p0:base", "previous:receipt"],
+        "sequential_feedback": {
+            "evidence_id": "previous:receipt", "policy": agents.policy_primitive(PolicySpec(breakout_sessions=10)),
+            "hypothesis_outcome": {"verdict": "rejected"},
+        },
+    }
+    output = _proposal(context)
+    assert agents.validate_strategy_proposal(output, context=context)
+    output["evidence_ids"] = ["p0:base"]
+    with pytest.raises(agents.InvalidWorkerOutput, match="cite and acknowledge"):
+        agents.validate_strategy_proposal(output, context=context)
+    output["evidence_ids"] = ["previous:receipt"]
+    output["prediction"]["prior_verdict"] = "supported"
+    with pytest.raises(agents.InvalidWorkerOutput, match="cite and acknowledge"):
+        agents.validate_strategy_proposal(output, context=context)
+
+
+def test_approved_responses_direct_dispatch_is_tool_free_and_caps_tokens(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import openai
+
+    from core.price_volume_model import budget_reservation, invoke_responses, load_model_approval
+
+    approval_path = tmp_path / "approval.json"
+    approval_path.write_text(json.dumps({
+        "model": "gpt-5-mini-2025-08-07", "input_tokens_per_call": 400,
+        "output_tokens_per_call": 100, "total_tokens": 1_000, "input_usd_per_million": "1",
+        "output_usd_per_million": "10", "total_usd": "0.0028",
+        "seconds_per_call": 2, "total_worker_seconds": 4,
+    }), encoding="utf-8")
+    approval = load_model_approval(approval_path)
+    assert budget_reservation(approval, 1)["cost_upper_bound_usd"] == "0.0014"
+    with pytest.raises(agents.CampaignBlocked, match="cannot reserve"):
+        budget_reservation(approval, 2)
+    for field, limit in (("total_tokens", 999), ("total_usd", "0.0027"), ("total_worker_seconds", 3)):
+        with pytest.raises(agents.CampaignBlocked, match="cannot reserve"):
+            budget_reservation({**approval, field: limit}, 1)
+
+    seen = []
+    count_result = SimpleNamespace(input_tokens=300)
+
+    async def count(**kwargs):
+        seen.append(("count", kwargs))
+        return count_result
+
+    async def create(**kwargs):
+        seen.append(("create", kwargs))
+        return SimpleNamespace(
+            id="response-fixture", model=approval["model"], status="completed",
+            output=[SimpleNamespace(type="message")], output_text='{"ok": true}',
+            usage=SimpleNamespace(input_tokens=300, output_tokens=20,
+                                  input_tokens_details=SimpleNamespace(cached_tokens=0)),
+        )
+
+    class FakeClient:
+        async def __aenter__(self):
+            return SimpleNamespace(
+                responses=SimpleNamespace(input_tokens=SimpleNamespace(count=count), create=create),
+            )
+
+        async def __aexit__(self, *_args):
+            pass
+
+    def client(**kwargs):
+        assert kwargs["max_retries"] == 0
+        return FakeClient()
+
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-fixture")
+    monkeypatch.setattr(openai, "AsyncOpenAI", client)
+    request = {"phase": "sequential_research"}
+    runtime = {"approval": approval, "reasoning_effort": "medium"}
+    result = invoke_responses(agents.BASELINE_AGENT, request, runtime=runtime, worker_dir=tmp_path)
+    assert result["response"] == {"ok": True}
+    assert result["usage"]["output_tokens"] == 20
+    assert [name for name, _ in seen] == ["count", "create"]
+    assert seen[0][1]["tools"] == seen[1][1]["tools"] == []
+    assert seen[1][1]["max_output_tokens"] == 100
+    assert seen[1][1]["store"] is False
+    count_result.input_tokens = 401
+    seen.clear()
+    result = invoke_responses(agents.BASELINE_AGENT, request, runtime=runtime, worker_dir=tmp_path)
+    assert result["status"] == "input_limit"
+    assert [name for name, _ in seen] == ["count"]
+
+
+def test_complete_bar_bundle_can_run_as_labeled_retrospective_input(synthetic_research_bundle, tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from core.price_volume_research import load_existing_data, research_prefix_digest, retrospective_universe
+
+    database = synthetic_research_bundle / "pit_bundle.sqlite3"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute(
+            "UPDATE dataset_metadata SET value = 'price_volume_complete_bar_subset_v1' WHERE key = 'bundle_kind'"
+        )
+        connection.commit()
+    manifest_path = synthetic_research_bundle / "bundle_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["bundle_sha256"] = agents.file_hash(database)
+    manifest_path.write_bytes(agents.canonical_json_bytes(manifest))
+
+    prefix = tmp_path / "curated-prefix"
+    with pytest.raises(ValueError, match="labeled engineering campaign"):
+        prepare_research_prefix(synthetic_research_bundle, prefix, end="2024-12-31")
+    prepare_research_prefix(synthetic_research_bundle, prefix, end="2024-12-31", retrospective_smoke=True)
+    before = load_existing_data(prefix)
+    after = load_existing_data(synthetic_research_bundle)
+    assert retrospective_universe(before) and retrospective_universe(after)
+    assert max(before["bars"]["date"]) == "2024-12-31"
+    assert research_prefix_digest(before, "2024-12-31") == research_prefix_digest(after, "2024-12-31")

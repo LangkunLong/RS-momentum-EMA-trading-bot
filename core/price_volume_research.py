@@ -8,6 +8,8 @@ import json
 import math
 import re
 import sqlite3
+import tempfile
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -39,6 +41,7 @@ IDENTITY_COLUMNS = (
 )
 _EXPOSED_METADATA_KEYS = {
     "bundle_kind",
+    "universe_selection",
     "data_cutoff",
     "non_tradable_reference_symbols_json",
     "prices_provenance_sha256",
@@ -115,9 +118,10 @@ def _identity_events(data: dict[str, Any], sessions: tuple[str, ...]) -> dict[st
     result: dict[str, set[str]] = {}
     for row in data.get("identity_map", []):
         admitted_end = row.get("admitted_end")
+        known_date = row.get("identity_asof") or ""
         if admitted_end and admitted_end < cutoff:
             event_index = next(
-                (index for index, day in enumerate(sessions) if day > admitted_end),
+                (index for index, day in enumerate(sessions) if day > admitted_end and day >= known_date),
                 None,
             )
             ticker = row.get("provider_symbol") or row.get("canonical_ticker")
@@ -127,7 +131,9 @@ def _identity_events(data: dict[str, Any], sessions: tuple[str, ...]) -> dict[st
         predecessor = (row.get("warmup_predecessor") or "").strip()
         admitted_start = row.get("admitted_start")
         if predecessor and admitted_start in session_set:
-            result.setdefault(str(admitted_start), set()).add(predecessor)
+            effective = next((day for day in sessions if day >= max(admitted_start, known_date)), None)
+            if effective is not None:
+                result.setdefault(effective, set()).add(predecessor)
     return result
 
 
@@ -292,6 +298,27 @@ def _buy_hold_benchmark(
     }
 
 
+def _has_open(bar: dict[str, Any] | None) -> bool:
+    return bar is not None and math.isfinite(bar["open"]) and bar["open"] > 0
+
+
+def _regime_metrics(daily_equity: list[dict[str, object]]) -> dict[str, dict[str, object]]:
+    groups = {key: [] for key in ("above_200dma", "at_or_below_200dma", "unavailable")}
+    previous = INITIAL_EQUITY_USD
+    for row in daily_equity:
+        equity = float(row["equity"])
+        groups[str(row["prior_close_spy_regime"])].append((equity / previous, float(row["exposure"])))
+        previous = equity
+    return {
+        regime: {
+            "sessions": len(days),
+            "compounded_daily_return": math.prod(growth for growth, _ in days) - 1 if days else None,
+            "mean_close_exposure": sum(exposure for _, exposure in days) / len(days) if days else None,
+        }
+        for regime, days in groups.items()
+    }
+
+
 def evaluate_policy(
     data: dict[str, Any],
     policy: PolicySpec,
@@ -322,6 +349,7 @@ def evaluate_policy(
         raise ValueError("both requested panel boundaries must be SPY sessions")
     first_index, final_index = session_index[start_date], session_index[end_date]
     panel_sessions = sessions[first_index : final_index + 1]
+    panel_bars = bars.loc[bars["date"].between(start_date, end_date)]
     if not panel_sessions:
         raise ValueError("evaluation panel contains no SPY sessions")
 
@@ -357,14 +385,18 @@ def evaluate_policy(
     previous_close_equity = INITIAL_EQUITY_USD
     pending_exits: dict[str, str] = {}
     pending_entries: list[dict[str, object]] = []
+    prior_close_regime = "unavailable"
     first_signal_index = first_index - 1
     if first_signal_index >= 0:
         first_spy = spy_rows.get(sessions[first_signal_index])
         if first_spy is not None and first_spy["bar_valid"] and first_signal_index >= 199:
             spy_window = [spy_rows.get(day) for day in sessions[first_signal_index - 199 : first_signal_index + 1]]
-            regime = all(row is not None and row["bar_valid"] for row in spy_window) and (
+            history_valid = all(row is not None and row["bar_valid"] for row in spy_window)
+            regime = history_valid and (
                 first_spy["close"] > sum(row["close"] for row in spy_window if row is not None) / 200
             )
+            if history_valid:
+                prior_close_regime = "above_200dma" if regime else "at_or_below_200dma"
             if regime:
                 pending_entries = _signal_candidates(
                     data=data,
@@ -424,7 +456,8 @@ def evaluate_policy(
             "skipped_entries": skipped_entries,
             "benchmark": None,
             "coverage_warnings": {
-                **data.get("coverage_warnings", {}),
+                "invalid_ohlcv_rows": int((~panel_bars["bar_valid"]).sum()) if "bar_valid" in panel_bars else None,
+                "zero_volume_rows": int((panel_bars["volume"] == 0).sum()),
                 "post_entry_discontinuities": discontinuities,
             },
             "input_hashes": dict(data.get("input_hashes", {})),
@@ -479,10 +512,7 @@ def evaluate_policy(
     for day_index in range(first_index, final_index + 1):
         day = sessions[day_index]
         spy_bar = spy_rows.get(day)
-        if spy_bar is None or not spy_bar["bar_valid"]:
-            return incomplete(day, "missing_or_invalid_spy_bar", {"kind": "spy_bar", "date": day})
-
-        # A held-data or identity discontinuity stops before this session's open.
+        # At the open, only the open price and effective identity are observable.
         for ticker in sorted(open_positions):
             if ticker in identity_events.get(day, set()):
                 return incomplete(
@@ -491,7 +521,7 @@ def evaluate_policy(
                     {"kind": "identity_event", "ticker": ticker, "date": day},
                 )
             held_bar = rows_by_ticker.get(ticker, {}).get(day)
-            if held_bar is None or not held_bar["bar_valid"]:
+            if not _has_open(held_bar):
                 return incomplete(
                     day,
                     "missing_or_invalid_held_symbol_bar",
@@ -499,6 +529,7 @@ def evaluate_policy(
                 )
 
         exited_today: set[str] = set()
+        zero_volume_exits = []
         for ticker, reason in list(pending_exits.items()):
             position = open_positions.get(ticker)
             if position is None:
@@ -510,6 +541,8 @@ def evaluate_policy(
                 quantity=float(position["quantity"]),
                 scenario=friction_scenario,
             )
+            if bar["volume"] == 0:
+                zero_volume_exits.append(ticker)
             delta_cents = _cash_delta_cents(fill.cash_delta)
             cash_cents += delta_cents
             record_fill(ticker, day, fill)
@@ -539,8 +572,8 @@ def evaluate_policy(
                 why = "already_held"
             elif not _is_member_at(ticker, day, events_by_ticker):
                 why = "not_member_at_execution"
-            elif bar is None or not bar["bar_valid"] or bar["volume"] <= 0:
-                why = "invalid_or_zero_volume_execution_bar"
+            elif not _has_open(bar):
+                why = "missing_or_invalid_execution_open"
             elif len(open_positions) >= MAX_HOLDINGS:
                 why = "position_limit"
             elif cash_cents <= 0:
@@ -582,9 +615,27 @@ def evaluate_policy(
             }
 
         pending_entries = []
+        if zero_volume_exits:
+            return incomplete(
+                day, "zero_volume_on_modeled_exit",
+                {"kind": "execution_bar_volume", "ticker": zero_volume_exits[0], "date": day},
+            )
+        if spy_bar is None or not spy_bar["bar_valid"]:
+            return incomplete(day, "missing_or_invalid_spy_bar", {"kind": "spy_bar", "date": day})
+        for ticker in sorted(open_positions):
+            if not rows_by_ticker[ticker][day]["bar_valid"]:
+                return incomplete(
+                    day, "missing_or_invalid_held_symbol_bar",
+                    {"kind": "held_symbol_bar", "ticker": ticker, "date": day},
+                )
         invested_value = 0.0
         for ticker, position in open_positions.items():
             bar = rows_by_ticker[ticker][day]
+            if bar["volume"] <= 0 and position["entry_date"] == day:
+                return incomplete(
+                    day, "zero_volume_after_modeled_entry",
+                    {"kind": "execution_bar_volume", "ticker": ticker, "date": day},
+                )
             previous_mark = float(position["last_mark"])
             close_value = float(bar["close"])
             day_return = close_value / previous_mark - 1.0 if previous_mark > 0 else 0.0
@@ -601,7 +652,10 @@ def evaluate_policy(
             return incomplete(day, "invalid_equity", {"kind": "portfolio_equity", "date": day})
         exposure = invested_value / equity
         daily_equity.append(
-            {"date": day, "equity": equity, "invested_value": invested_value, "exposure": exposure}
+            {
+                "date": day, "equity": equity, "invested_value": invested_value, "exposure": exposure,
+                "prior_close_spy_regime": prior_close_regime,
+            }
         )
         last_valuation = {
             "date": day,
@@ -616,11 +670,13 @@ def evaluate_policy(
         regime_days = sessions[max(0, day_index - 199) : day_index + 1]
         if len(regime_days) < 200:
             regime_on = False
+            prior_close_regime = "unavailable"
         else:
             regime_bars = [spy_rows.get(session) for session in regime_days]
             if any(bar is None or not bar["bar_valid"] for bar in regime_bars):
                 return incomplete(day, "missing_or_invalid_spy_lookback", {"kind": "spy_lookback", "date": day})
             regime_on = spy_bar["close"] > sum(bar["close"] for bar in regime_bars if bar is not None) / 200
+            prior_close_regime = "above_200dma" if regime_on else "at_or_below_200dma"
 
         for ticker in sorted(open_positions):
             ticker_rows = rows_by_ticker[ticker]
@@ -665,6 +721,7 @@ def evaluate_policy(
         friction_costs=friction_costs,
         turnover=turnover,
     )
+    metrics["by_prior_close_spy_regime"] = _regime_metrics(daily_equity)
     benchmark = _buy_hold_benchmark(
         spy_bars=spy_rows,
         panel_sessions=panel_sessions,
@@ -729,6 +786,7 @@ def research_utility(
             "reference_max_drawdown": float(parent_metrics["max_drawdown"]),
             "candidate_max_drawdown": float(proposed_metrics["max_drawdown"]),
             "candidate_closed_trade_count": int(proposed_metrics.get("closed_trade_count", 0)),
+            "reference_closed_trade_count": int(parent_metrics.get("closed_trade_count", 0)),
         }
 
     if incomplete:
@@ -906,6 +964,7 @@ def load_existing_data(data_root: Path) -> dict[str, Any]:
 
     metadata = {key: value for key, value in raw_metadata.items() if key in _EXPOSED_METADATA_KEYS}
     metadata.setdefault("data_cutoff", manifest.get("data_cutoff"))
+    metadata.setdefault("bundle_kind", manifest.get("bundle_kind"))
     metadata["non_tradable_reference_symbols"] = tuple(reference_symbols)
     coverage_warnings = {
         "invalid_ohlcv_rows": int((~prices["bar_valid"]).sum()),
@@ -925,3 +984,91 @@ def load_existing_data(data_root: Path) -> dict[str, Any]:
         },
         "coverage_warnings": coverage_warnings,
     }
+
+
+def _known_identities(identity_map: list[dict[str, str]], end: str) -> list[dict[str, str]]:
+    return [
+        {**row, "admitted_end": min(row["admitted_end"] or "", end)}
+        for row in identity_map
+        if (row["identity_asof"] or "") <= end and (row["admitted_start"] or "") <= end
+    ]
+
+
+def retrospective_universe(data: dict[str, Any]) -> bool:
+    return (
+        data["metadata"].get("bundle_kind") == "price_volume_complete_bar_subset_v1"
+        or data["metadata"].get("universe_selection") == "full_period_coverage"
+    )
+
+
+def research_prefix_digest(data: dict[str, Any], end: str) -> str:
+    """Identify the market observations shared by the optimization and audit bundles."""
+    digest = hashlib.sha256()
+    for key, column in (("bars", "date"), ("membership", "effective_date")):
+        frame = data[key]
+        rows = frame.loc[frame[column] <= end]
+        # Normalize SQL inference for a prefix with all integral or all valid prices.
+        if key == "bars":
+            rows = rows.astype({name: "float64" for name in ("open", "high", "low", "close", "volume")})
+        # The loader orders observations by date and ticker.
+        digest.update(key.encode())
+        digest.update(pd.util.hash_pandas_object(rows, index=False).to_numpy(dtype="<u8").tobytes())
+    identities = _known_identities(data["identity_map"], end)
+    digest.update(json.dumps(identities, sort_keys=True).encode("utf-8"))
+    digest.update(json.dumps(data["metadata"]["non_tradable_reference_symbols"]).encode("utf-8"))
+    return digest.hexdigest()
+
+
+def prepare_research_prefix(source_root: Path, output: Path, *, end: str, retrospective_smoke: bool = False) -> None:
+    """Export a chronological research prefix without selecting tickers on future coverage."""
+    source_root = source_root.resolve(strict=True)
+    output = output.resolve()
+    if output.exists() or output.is_relative_to(source_root) or source_root.is_relative_to(output):
+        raise ValueError("the research export requires a new directory outside the saved source")
+    data = load_existing_data(source_root)
+    retrospective = retrospective_universe(data)
+    if retrospective and not retrospective_smoke:
+        raise ValueError("full-period curation is eligible only for an explicitly labeled engineering campaign")
+    if end not in data["sessions"]:
+        raise ValueError("the research cutoff must be an observed SPY session")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".research-prefix-", dir=output.parent) as staging:
+        root = Path(staging) / "bundle"
+        root.mkdir()
+        database = root / "pit_bundle.sqlite3"
+        provenance = {key: value for key, value in data["provenance"].items() if key != "price_row_count"}
+        (root / "prices_provenance.json").write_text(json.dumps(provenance, sort_keys=True) + "\n", encoding="utf-8")
+        with (root / "pit_price_identity_map.csv").open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=IDENTITY_COLUMNS)
+            writer.writeheader()
+            writer.writerows(_known_identities(data["identity_map"], end))
+        with closing(sqlite3.connect(database.as_uri(), uri=True)) as connection:
+            source_uri = (source_root / "pit_bundle.sqlite3").as_uri() + "?mode=ro"
+            connection.execute("ATTACH DATABASE ? AS saved", (source_uri,))
+            connection.execute(
+                "CREATE TABLE price AS SELECT trade_date, ticker, open, high, low, close, volume "
+                "FROM saved.price WHERE trade_date <= ? ORDER BY trade_date, ticker", (end,),
+            )
+            connection.execute(
+                "CREATE TABLE membership AS SELECT effective_date, ticker, member FROM saved.membership "
+                "WHERE effective_date <= ? ORDER BY effective_date, ticker", (end,),
+            )
+            connection.execute("CREATE TABLE dataset_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            connection.executemany("INSERT INTO dataset_metadata VALUES (?, ?)", (
+                ("bundle_kind", "price_volume_chronological_prefix_v1"),
+                ("data_cutoff", end),
+                ("universe_selection", "full_period_coverage" if retrospective else
+                 data["metadata"].get("universe_selection", "source_membership")),
+            ))
+            connection.commit()
+        manifest = {
+            "bundle_sha256": _sha256(database),
+            "data_cutoff": end,
+            "non_tradable_reference_symbols": list(data["metadata"]["non_tradable_reference_symbols"]),
+            "metadata": {
+                "prices_provenance_sha256": _sha256(root / "prices_provenance.json"),
+                "price_identity_map_sha256": _sha256(root / "pit_price_identity_map.csv"),
+            },
+        }
+        (root / "bundle_manifest.json").write_text(json.dumps(manifest, sort_keys=True) + "\n", encoding="utf-8")
+        root.rename(output)

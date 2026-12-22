@@ -291,7 +291,7 @@ def test_missing_selected_entry_does_not_promote_the_next_ranked_ticker(
     buys = [fill["ticker"] for fill in result["fills"] if fill["side"] == "BUY"]
     assert buys == ["BBB", "CCC", "DDD", "EEE"]
     assert result["skipped_entries"] == [
-        {"date": data["sessions"][200], "ticker": "AAA", "reason": "invalid_or_zero_volume_execution_bar"}
+        {"date": data["sessions"][200], "ticker": "AAA", "reason": "missing_or_invalid_execution_open"}
     ]
 
 
@@ -520,3 +520,20 @@ def test_incomplete_utility_stays_null_and_score_always_uses_two_proposals():
     )["research_score"] == pytest.approx(0.02)
     with pytest.raises(ValueError, match="exactly two"):
         aggregate_research_score([{"comparable": True, "utility": 0.025}])
+
+
+def test_open_fill_cannot_use_final_daily_volume(price_volume_market_factory):
+    data = price_volume_market_factory(
+        sessions=230,
+        tickers=("AAA",),
+        close_overrides={("AAA", 199): 41.0},
+        volume_overrides={("AAA", 199): 1_500.0},
+    )
+    start, end = data["sessions"][200], data["sessions"][201]
+    normal = evaluate_policy(data, PolicySpec(), start=start, end=end)
+    mask = (data["bars"]["date"] == start) & (data["bars"]["ticker"] == "AAA")
+    data["bars"].loc[mask, "volume"] = 0
+    suspicious = evaluate_policy(data, PolicySpec(), start=start, end=end)
+    assert normal["fills"] and normal["fills"][0] == suspicious["fills"][0]
+    assert suspicious["status"] == "incomplete"
+    assert suspicious["incomplete_reason"] == "zero_volume_after_modeled_entry"

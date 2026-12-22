@@ -9,19 +9,18 @@ from pathlib import Path
 from typing import Sequence
 
 from core.price_volume_agents import (
-    CampaignError,
     CampaignBlocked,
+    CampaignError,
     CampaignJournal,
+    PANEL_RANGES,
     _write_campaign_report,
+    audit_campaign,
+    campaign_lock,
     campaign_report,
     run_campaign,
 )
-from core.price_volume_research import load_existing_data
-
-
-DEFAULT_DATA_ROOT = Path(
-    r"C:\Projects\trading_bot\RS-momentum-EMA-trading-bot\.artifacts\data\development-sp500-v2"
-)
+from core.price_volume_model import invoke_responses, load_model_approval
+from core.price_volume_research import load_existing_data, prepare_research_prefix
 
 
 def _json_line(value: object) -> None:
@@ -48,23 +47,47 @@ def _parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     inspect_parser = subparsers.add_parser("inspect", help="verify saved inputs and print their identities")
-    inspect_parser.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
+    inspect_parser.add_argument("--data-root", type=Path, required=True)
+
+    prepare_parser = subparsers.add_parser("prepare", help="export the chronological pre-audit bundle")
+    prepare_parser.add_argument("--data-root", type=Path, required=True, help="original point-in-time source")
+    prepare_parser.add_argument("--output", type=Path, required=True)
+    prepare_parser.add_argument("--retrospective-smoke", action="store_true",
+                                help="permit full-period curated inputs for engineering evidence")
 
     run_parser = subparsers.add_parser("run", help="start the one bounded campaign")
-    run_parser.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
+    run_parser.add_argument("--data-root", type=Path, required=True, help="pre-audit bundle from prepare")
     run_parser.add_argument("--output", type=Path, required=True)
 
     resume_parser = subparsers.add_parser("resume", help="resume settled work without redispatch")
     resume_parser.add_argument("--output", type=Path, required=True)
 
+    audit_parser = subparsers.add_parser("audit", help="evaluate an already frozen pair of research policies")
+    audit_parser.add_argument("--data-root", type=Path, required=True, help="separately held audit bundle")
+    audit_parser.add_argument("--output", type=Path, required=True)
+
     report_parser = subparsers.add_parser("report", help="rebuild the report from the journal")
     report_parser.add_argument("--output", type=Path, required=True)
+    for command in (run_parser, resume_parser, audit_parser):
+        command.add_argument("--approval", type=Path, required=True,
+                             help="operator-approved API model, token, execution and cost limits")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
+        model_args = {}
+        if getattr(args, "approval", None) is not None:
+            model_args = {"worker": invoke_responses, "runtime": {"approval": load_model_approval(args.approval)}}
+        if args.command == "prepare":
+            output = _safe_output(args.output, data_root=args.data_root)
+            prepare_research_prefix(
+                args.data_root, output, end=PANEL_RANGES["selection"][1],
+                retrospective_smoke=args.retrospective_smoke,
+            )
+            _json_line({"research_bundle": str(output), "data_cutoff": PANEL_RANGES["selection"][1]})
+            return 0
         if args.command == "inspect":
             data = load_existing_data(args.data_root.resolve())
             _json_line(
@@ -82,24 +105,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "run":
             data_root = args.data_root.resolve()
             output = _safe_output(args.output, data_root=data_root)
-            report = run_campaign(output, data_root=data_root)
+            report = run_campaign(output, data_root=data_root, **model_args)
             _json_line(report)
-            return 0 if report["status"] == "complete" else 2
+            return 0 if report["status"] in {"awaiting_audit", "complete"} else 2
         if args.command == "resume":
             output = args.output.resolve()
             data_root = _campaign_data_root(output)
             output = _safe_output(output, data_root=data_root)
-            report = run_campaign(output, data_root=data_root)
+            report = run_campaign(output, data_root=data_root, **model_args)
+            _json_line(report)
+            return 0 if report["status"] in {"awaiting_audit", "complete"} else 2
+        if args.command == "audit":
+            output = _safe_output(args.output, data_root=args.data_root)
+            report = audit_campaign(output, audit_data_root=args.data_root.resolve(), **model_args)
             _json_line(report)
             return 0 if report["status"] == "complete" else 2
         if args.command == "report":
             output = args.output.resolve()
             data_root = _campaign_data_root(output)
             output = _safe_output(output, data_root=data_root)
-            report = campaign_report(output)
-            _write_campaign_report(output, report)
+            with campaign_lock(output):
+                report = campaign_report(output)
+                _write_campaign_report(output, report)
             _json_line(report)
-            return 0 if report["status"] == "complete" else 2
+            return 0 if report["status"] in {"awaiting_audit", "complete"} else 2
     except (CampaignError, ValueError, OSError) as exc:
         print(f"blocked: {exc}", file=sys.stderr)
         return 2
