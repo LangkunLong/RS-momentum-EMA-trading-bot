@@ -1,5 +1,7 @@
 # Recursive Agent Optimization M1 Implementation Plan
 
+> Historical planning document. The [operating guide](m1-operation.md) and [closeout](m1-closeout.md) describe the implemented M1 and completed campaign.
+
 > **For agentic workers:** Implement sequentially with `superpowers:executing-plans` after user review; use the subagent-driven workflow only if selected. All work below is prospective.
 
 **Goal:** Build the smallest complete system in which agents generate real experiments, measure outcomes, revise themselves, and use accepted revisions in the next generation.

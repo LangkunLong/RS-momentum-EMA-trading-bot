@@ -1,5 +1,7 @@
 # Recursive research agents M1: minimal end-to-end design
 
+> Historical planning document. The [operating guide](m1-operation.md) and [closeout](m1-closeout.md) describe the implemented M1 and completed campaign.
+
 Date: December 18, 2026. Status: implementation plan ready for review; no bot implementation or agent campaign has run.
 
 ## What we are building
