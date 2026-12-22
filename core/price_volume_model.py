@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 import json
 import os
 import re
@@ -23,7 +24,8 @@ def load_model_approval(path: Path) -> dict[str, Any]:
     openrouter = isinstance(approval, dict) and approval.get("provider") == "openrouter"
     if openrouter:
         required |= {"provider", "endpoint"}
-    if not isinstance(approval, dict) or set(approval) != required:
+    optional = {"prior_dispatch_intents", "revision_generations"}
+    if not isinstance(approval, dict) or set(approval) - optional != required:
         raise ValueError("approval must name the model and all token, cost and execution limits")
     model = approval["model"]
     if openrouter:
@@ -43,6 +45,12 @@ def load_model_approval(path: Path) -> dict[str, Any]:
         raise ValueError("approval token and second limits must be positive integers")
     if approval["seconds_per_call"] > 180 or approval["output_tokens_per_call"] < 16:
         raise ValueError("use at most 180 seconds and at least 16 output tokens per call")
+    prior = approval.get("prior_dispatch_intents", 0)
+    generations = approval.get("revision_generations", 3)
+    if type(prior) is not int or prior < 0 or type(generations) is not int or not 1 <= generations <= 3:
+        raise ValueError("approval must have nonnegative prior intents and one to three revision generations")
+    if prior + (12 + 5 * generations) > 27:
+        raise ValueError("the planned campaign does not fit within the 27 approved intents including prior runs")
     for key in ("input_usd_per_million", "output_usd_per_million", "total_usd"):
         if not isinstance(approval[key], str):
             raise ValueError("approval amounts must be decimal strings")
@@ -65,7 +73,7 @@ def budget_reservation(approval: dict[str, Any], prior_calls: int) -> dict[str, 
         Decimal(approval["input_usd_per_million"]) * inputs
         + Decimal(approval["output_usd_per_million"]) * outputs
     ) / 1_000_000
-    calls = prior_calls + 1
+    calls = approval.get("prior_dispatch_intents", 0) + prior_calls + 1
     if (
         calls * (inputs + outputs) > approval["total_tokens"]
         or calls * cost > Decimal(approval["total_usd"])
@@ -109,11 +117,33 @@ def _openrouter_route(endpoint_catalog: dict[str, Any], approval: dict[str, Any]
     return route["provider_name"]
 
 
+def _openrouter_schema(request: dict[str, Any]) -> dict[str, Any]:
+    from core.price_volume_agents import _worker_schema_for_request
+
+    schema = deepcopy(_worker_schema_for_request(request))
+    fields = schema["properties"]
+    for key in ("parent_policy_hash", "parent_agent_hash", "context_sha256"):
+        values = request.get("allowed_parent_policy_hashes") if key == "parent_policy_hash" else None
+        if not values and key in request:
+            values = [request[key]]
+        if key in fields and values:
+            fields[key]["enum"] = values
+    if request.get("evidence_ids"):
+        fields["evidence_ids"]["items"]["enum"] = request["evidence_ids"]
+    if "prediction" in fields:
+        feedback = request.get("sequential_feedback")
+        verdict = None if feedback is None else feedback["hypothesis_outcome"]["verdict"]
+        fields["prediction"]["properties"]["prior_verdict"] = {
+            "type": "null" if verdict is None else "string", "enum": [verdict],
+        }
+    return schema
+
+
 def invoke_openrouter(agent, request, *, runtime, worker_dir) -> dict[str, Any]:
     """Make one tool-free request on an exact OpenRouter route with no paid fallback."""
     import httpx
 
-    from core.price_volume_agents import MAX_RESPONSE_BYTES, _worker_schema_for_request, canonical_json_bytes
+    from core.price_volume_agents import MAX_RESPONSE_BYTES, canonical_json_bytes
 
     approval = runtime["approval"]
     seconds = approval["seconds_per_call"]
@@ -135,7 +165,11 @@ def invoke_openrouter(agent, request, *, runtime, worker_dir) -> dict[str, Any]:
                             "content": (
                                 "Act as a trading-strategy researcher. Apply the supplied agent instruction "
                                 "and notes to the request. Follow the fixed experiment contract and response "
-                                "schema. Return a single structured response using only the supplied evidence."
+                                "schema. Return a single structured response using only the supplied evidence. "
+                                "Set prior_verdict to JSON null unless sequential_feedback supplies a verdict, "
+                                "in which case copy that verdict and cite its evidence_id. Write CAGR and "
+                                "drawdown thresholds as fractions, where 0.01 means one percentage point. "
+                                "Use only reported figures and describe untested mechanisms as hypotheses."
                             ),
                         },
                         {
@@ -154,7 +188,7 @@ def invoke_openrouter(agent, request, *, runtime, worker_dir) -> dict[str, Any]:
                         },
                     },
                     "response_format": {"type": "json_schema", "json_schema": {
-                        "name": "m1_research_response", "strict": True, "schema": _worker_schema_for_request(request),
+                        "name": "m1_research_response", "strict": True, "schema": _openrouter_schema(request),
                     }},
                     "reasoning": {"effort": runtime["reasoning_effort"], "exclude": True},
                     "max_tokens": approval["output_tokens_per_call"],

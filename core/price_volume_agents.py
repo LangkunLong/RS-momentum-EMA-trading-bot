@@ -783,11 +783,12 @@ def _dispatch_once(
         reservations = journal.find("reserved", "call_id", call_id)
         if reservations and reservations[-1]["payload"].get("request_sha256") != hashlib.sha256(request_bytes).hexdigest():
             raise CampaignBlocked(f"reservation {call_id} does not match its journaled request")
-    if _dispatch_count(journal) >= NORMAL_DISPATCH_BUDGET:
+    approval = runtime.get("approval")
+    prior_dispatches = (approval or {}).get("prior_dispatch_intents", 0)
+    if prior_dispatches + _dispatch_count(journal) >= NORMAL_DISPATCH_BUDGET:
         raise CampaignBlocked("the fixed 27-call campaign budget is exhausted")
     if _dispatch_count(journal) >= HARD_DISPATCH_LIMIT:
         raise CampaignBlocked("30 durable dispatch intents reached")
-    approval = runtime.get("approval")
     try:
         budget = None if approval is None else budget_reservation(approval, _dispatch_count(journal))
     except CampaignBlocked as exc:
@@ -1613,7 +1614,8 @@ def run_campaign(
         active_verdict: dict[str, Any] = {"decision": "reference_A0", "generation": None}
         verdicts = {agent_hash(BASELINE_AGENT): active_verdict}
 
-        for generation in range(1, 4):
+        generations = (actual_runtime.get("approval") or {}).get("revision_generations", 3)
+        for generation in range(1, generations + 1):
             revision = _revision_call(
                 journal,
                 agent=active_agent,
@@ -1784,7 +1786,7 @@ def audit_campaign(
                 agent=BASELINE_AGENT,
                 panel_id="audit",
                 stage="audit_A0",
-                generation=3,
+                generation=(actual_runtime.get("approval") or {}).get("revision_generations", 3),
                 p0_receipts=audit_receipts,
                 runtime=actual_runtime,
                 worker=worker,
@@ -1796,7 +1798,7 @@ def audit_campaign(
                 agent=final_agent,
                 panel_id="audit",
                 stage="audit_final",
-                generation=3,
+                generation=(actual_runtime.get("approval") or {}).get("revision_generations", 3),
                 p0_receipts=audit_receipts,
                 runtime=actual_runtime,
                 worker=worker,
@@ -2011,6 +2013,8 @@ def campaign_report(campaign_dir: Path) -> dict[str, Any]:
         budget_accounting = {
             "provider_metered_usd": str(sum(provider_costs, Decimal(0))) if len(provider_costs) == len(calls) else None,
             "provider_metered_subtotal_usd": str(sum(provider_costs, Decimal(0))) if provider_costs else None,
+            "prior_dispatch_intents": approval.get("prior_dispatch_intents", 0),
+            "revision_generations": approval.get("revision_generations", 3),
             "reserved_tokens": sum(item["input_tokens"] + item["output_tokens"] for item in reservations),
             "reserved_worker_seconds": sum(item["seconds"] for item in reservations),
             "reserved_usd": str(sum(Decimal(item["cost_upper_bound_usd"]) for item in reservations)),
@@ -2038,7 +2042,7 @@ def campaign_report(campaign_dir: Path) -> dict[str, Any]:
             "required_receipt_count": len(preflight_panels) * 2,
         },
         "dispatch_count": len(intents),
-        "dispatch_limit": NORMAL_DISPATCH_BUDGET,
+        "dispatch_limit": 12 + 5 * (approval or {}).get("revision_generations", 3),
         "hard_dispatch_ceiling": HARD_DISPATCH_LIMIT,
         "calls": calls,
         "campaign_usage": total_usage if usage_complete else None,

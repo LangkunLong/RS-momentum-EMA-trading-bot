@@ -829,6 +829,8 @@ def test_openrouter_campaign_pins_route_and_retains_provider_usage(tmp_path, mon
     }
     assert messages[0]["tools"] == messages[0]["plugins"] == []
     assert messages[0]["max_tokens"] == 8192
+    prediction_schema = messages[0]["response_format"]["json_schema"]["schema"]["properties"]["prediction"]
+    assert prediction_schema["properties"]["prior_verdict"] == {"type": "null", "enum": [None]}
     route["context_length"] = 262144
     result = invoke_openrouter(agents.BASELINE_AGENT, {"phase": "research"}, runtime=runtime, worker_dir=tmp_path)
     assert result["status"] == "worker_failed"
