@@ -25,6 +25,8 @@ def load_model_approval(path: Path) -> dict[str, Any]:
     if openrouter:
         required |= {"provider", "endpoint"}
     optional = {"prior_dispatch_intents", "revision_generations"}
+    if openrouter:
+        optional.add("model_snapshot")
     if not isinstance(approval, dict) or set(approval) - optional != required:
         raise ValueError("approval must name the model and all token, cost and execution limits")
     model = approval["model"]
@@ -35,6 +37,12 @@ def load_model_approval(path: Path) -> dict[str, Any]:
             or not re.fullmatch(r"[a-z0-9-]+/[a-z0-9./-]+", approval["endpoint"])
         ):
             raise ValueError("OpenRouter approval must name a model and an exact provider endpoint")
+        snapshot = approval.get("model_snapshot")
+        if snapshot is not None and (
+            not isinstance(snapshot, str)
+            or not re.fullmatch(re.escape(model) + r"-[0-9]{8}", snapshot)
+        ):
+            raise ValueError("an OpenRouter model snapshot must pin the approved model and release date")
     elif not isinstance(model, str) or not re.fullmatch(r"[a-z0-9.\-]+-\d{4}-\d{2}-\d{2}", model):
         raise ValueError("approval must pin a dated API model snapshot")
     if any(
@@ -100,6 +108,9 @@ def _openrouter_route(endpoint_catalog: dict[str, Any], approval: dict[str, Any]
     if data["id"] != approval["model"] or len(routes) != 1:
         raise ValueError("the approved model/provider route is unavailable")
     route = routes[0]
+    pinned = approval.get("model_snapshot")
+    if pinned is not None and route["name"].rsplit(" | ", 1)[-1] != pinned:
+        raise ValueError("the approved OpenRouter route no longer serves the pinned model snapshot")
     supported = set(route.get("supported_parameters") or ())
     if not {"max_tokens", "response_format", "structured_outputs", "reasoning"} <= supported:
         raise ValueError("the approved route lacks the campaign response and token controls")
@@ -203,7 +214,8 @@ def invoke_openrouter(agent, request, *, runtime, worker_dir) -> dict[str, Any]:
                 "status": "worker_failed", "usage": None,
                 "provider_response_id": payload.get("id"), "provider": payload.get("provider"),
             }
-            if payload.get("model") != approval["model"] or payload.get("provider") != provider:
+            accepted_models = {approval["model"], approval.get("model_snapshot", approval["model"])}
+            if payload.get("model") not in accepted_models or payload.get("provider") != provider:
                 return {**result, "provider_reason": "unexpected_model_or_provider"}
             usage = payload.get("usage")
             if not isinstance(usage, dict):

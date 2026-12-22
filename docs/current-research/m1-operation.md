@@ -43,6 +43,7 @@ The live controller supports an OpenAI Responses snapshot with `OPENAI_API_KEY` 
 | --- | --- |
 | `model` | Dated OpenAI Responses snapshot or an OpenRouter model ID that supports structured outputs and medium reasoning |
 | `provider`, `endpoint` | OpenRouter only. Use `openrouter` and the exact provider endpoint tag, such as `deepinfra/bf16` |
+| `model_snapshot` | Optional exact dated release advertised by the pinned OpenRouter endpoint |
 | `input_tokens_per_call`, `output_tokens_per_call` | Positive integer ceilings. For OpenAI, count the structured request before generation. For OpenRouter, reserve the route's full advertised context. Both enforce the API output limit |
 | `total_tokens` | Combined reservation ceiling across optimization and audit |
 | `input_usd_per_million`, `output_usd_per_million`, `total_usd` | Decimal strings. Use verified upper-bound standard-tier rates for the approved model |

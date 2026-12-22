@@ -831,6 +831,14 @@ def test_openrouter_campaign_pins_route_and_retains_provider_usage(tmp_path, mon
     assert messages[0]["max_tokens"] == 8192
     prediction_schema = messages[0]["response_format"]["json_schema"]["schema"]["properties"]["prediction"]
     assert prediction_schema["properties"]["prior_verdict"] == {"type": "null", "enum": [None]}
+    from core.price_volume_model import _openrouter_route
+    pinned = {**approval, "model_snapshot": "openai/gpt-oss-120b-20250101"}
+    catalog = {"data": {"id": approval["model"], "endpoints": [route]}}
+    route["name"] = "DeepInfra | openai/gpt-oss-120b-20250101"
+    assert _openrouter_route(catalog, pinned) == "DeepInfra"
+    route["name"] = "DeepInfra | openai/gpt-oss-120b-20250102"
+    with pytest.raises(ValueError, match="pinned model snapshot"):
+        _openrouter_route(catalog, pinned)
     route["context_length"] = 262144
     result = invoke_openrouter(agents.BASELINE_AGENT, {"phase": "research"}, runtime=runtime, worker_dir=tmp_path)
     assert result["status"] == "worker_failed"
