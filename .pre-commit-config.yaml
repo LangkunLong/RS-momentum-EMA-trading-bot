@@ -1,7 +1,3 @@
-# Preserve immutable historical records; INDEX.json records their content hashes.
-# Archived source has a .reference suffix and is not active application code.
-exclude: ^docs/superpowers/local-history/2026-09-18/files/
-
 repos:
   # Ruff: lint for real bugs only (no formatting, no style)
   - repo: https://github.com/astral-sh/ruff-pre-commit
