@@ -165,23 +165,21 @@ def _signal_candidates(
     for ticker, ticker_rows in rows_by_ticker.items():
         if ticker in non_tradable or ticker in held_tickers or not _is_member_at(ticker, day, events_by_ticker):
             continue
+        current = ticker_rows.get(day)
+        lookback_days = sessions[day_index - policy.breakout_sessions : day_index]
+        lookback = [ticker_rows.get(session) for session in lookback_days]
+        if current is None or any(row is None for row in lookback):
+            continue
+        if current["close"] <= max(row["high"] for row in lookback if row is not None):
+            continue
+        mean_volume = sum(row["volume"] for row in lookback if row is not None) / policy.breakout_sessions
+        if current["volume"] < policy.volume_multiplier * mean_volume:
+            continue
         eligible_days = sessions[day_index - 199 : day_index + 1]
-        eligibility_rows = [ticker_rows.get(session) for session in eligible_days]
         if any(
             row is None or not row["bar_valid"] or row["volume"] <= 0
-            for row in eligibility_rows
+            for row in (ticker_rows.get(session) for session in eligible_days)
         ):
-            continue
-
-        current = ticker_rows.get(day)
-        prior_breakout = [ticker_rows.get(session) for session in sessions[day_index - policy.breakout_sessions : day_index]]
-        prior_volume = [ticker_rows.get(session) for session in sessions[day_index - policy.breakout_sessions : day_index]]
-        if current is None or any(row is None for row in prior_breakout):
-            continue
-        if current["close"] <= max(row["high"] for row in prior_breakout if row is not None):
-            continue
-        mean_volume = sum(row["volume"] for row in prior_volume if row is not None) / policy.breakout_sessions
-        if current["volume"] < policy.volume_multiplier * mean_volume:
             continue
         rank_reference = ticker_rows.get(sessions[day_index - 63])
         if rank_reference is None or rank_reference["close"] <= 0:
@@ -356,7 +354,7 @@ def evaluate_policy(
     if bars.duplicated(["date", "ticker"]).any():
         raise ValueError("duplicate price key detected")
     rows_by_ticker: dict[str, dict[str, dict[str, Any]]] = {}
-    for raw in bars.to_dict(orient="records"):
+    for raw in bars.loc[bars["date"] <= end_date].to_dict(orient="records"):
         ticker = str(raw["ticker"])
         day = str(raw["date"])
         try:

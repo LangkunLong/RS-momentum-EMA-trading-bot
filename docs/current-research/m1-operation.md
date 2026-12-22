@@ -37,17 +37,18 @@ Add `--retrospective-smoke` to `prepare` for the approved December complete-bar 
 
 ## Campaign approval and accounting
 
-The live route uses the repository's OpenAI SDK with a dated Responses model snapshot, tools disabled, no response storage, no retries, and a separately provisioned `OPENAI_API_KEY`. The historical Codex CLI adapter cannot enforce a provider token or dollar ceiling, so the campaign entry point requires the approved API route. The operator must authorize the fixed model and budget before launch. Put the following fields in the approval JSON. Keep credentials out of the file.
+The live controller supports an OpenAI Responses snapshot with `OPENAI_API_KEY` or an exact OpenRouter provider route with `OPENROUTER_API_KEY` or `OPENROUTER`. Both routes disable tools and retries. OpenAI Responses disables response storage. OpenRouter disables fallback routes and checks the selected provider's published pricing, context limit, and structured-output support before every dispatch. The historical Codex CLI adapter lacks a provider token or dollar ceiling. The operator must authorize the fixed model and budget before launch. Put the following fields in the approval JSON. Keep credentials out of the file.
 
 | Field | Meaning |
 | --- | --- |
-| `model` | Dated Responses model snapshot that supports Structured Outputs and medium reasoning |
-| `input_tokens_per_call`, `output_tokens_per_call` | Positive integer ceilings. Count the structured request before generation and enforce the API output limit |
+| `model` | Dated OpenAI Responses snapshot or an OpenRouter model ID that supports structured outputs and medium reasoning |
+| `provider`, `endpoint` | OpenRouter only. Use `openrouter` and the exact provider endpoint tag, such as `deepinfra/bf16` |
+| `input_tokens_per_call`, `output_tokens_per_call` | Positive integer ceilings. For OpenAI, count the structured request before generation. For OpenRouter, reserve the route's full advertised context. Both enforce the API output limit |
 | `total_tokens` | Combined reservation ceiling across optimization and audit |
 | `input_usd_per_million`, `output_usd_per_million`, `total_usd` | Decimal strings. Use verified upper-bound standard-tier rates for the approved model |
 | `seconds_per_call`, `total_worker_seconds` | Positive integer bounds for model-call wall time and cumulative reservations. The per-call ceiling is at most 180 seconds |
 
-The controller maintains a 27-intent protocol cap. It conservatively reserves the full input/output envelope, undiscounted cost and worker time for each intent. Reserve enough for 27 slots to finish the full protocol. The report preserves reservations, authoritative token usage where available, and a quote-based spend estimate. Provider billing should be verified independently. Locally, the fixed number of proposals and two scenarios bound the number of evaluations. No paid campaign is necessary to run the smoke demonstration.
+The controller maintains a 27-intent protocol cap. It conservatively reserves the full input/output envelope, undiscounted cost and worker time for each intent. Reserve enough for 27 slots to finish the full protocol. The report preserves reservations, authoritative token usage where available, OpenRouter-reported costs, and a quote-based spend estimate. Provider billing should be verified independently. Locally, the fixed number of proposals and two scenarios bound the number of evaluations. No paid campaign is necessary to run the smoke demonstration.
 
 ## Evidence and acceptance
 

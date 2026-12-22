@@ -16,7 +16,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from core.price_volume_model import budget_reservation, invoke_responses
+from core.price_volume_model import _openrouter_key, budget_reservation, invoke_openrouter, invoke_responses
 from core.price_volume_research import (
     BASE_COST_SCENARIO,
     STRESS_COST_SCENARIO,
@@ -1470,16 +1470,23 @@ def _campaign_runtime(source_root: Path, worker: Callable, runtime: dict | None)
     settings = dict(runtime or {})
     if worker is invoke_codex:
         raise CampaignBlocked("Codex CLI cannot enforce the token and USD caps; an approved API worker is required")
-    if worker is invoke_responses:
+    if worker in (invoke_responses, invoke_openrouter):
         approval = settings.get("approval")
         if not approval:
             raise CampaignBlocked("an explicit model campaign approval is required")
-        if not os.getenv("OPENAI_API_KEY"):
-            raise CampaignBlocked("OPENAI_API_KEY is unavailable for the approved campaign")
         settings["model"] = approval["model"]
         settings["reasoning_effort"] = "medium"
-        settings["worker_kind"] = "openai_responses"
-        settings["sdk_version"] = __import__("openai").__version__
+        if worker is invoke_openrouter:
+            if approval.get("provider") != "openrouter":
+                raise CampaignBlocked("the campaign requires the approved OpenRouter endpoint")
+            _openrouter_key()
+            settings["worker_kind"] = "openrouter"
+            settings["sdk_version"] = __import__("httpx").__version__
+        else:
+            if not os.getenv("OPENAI_API_KEY"):
+                raise CampaignBlocked("OPENAI_API_KEY is unavailable for the approved campaign")
+            settings["worker_kind"] = "openai_responses"
+            settings["sdk_version"] = __import__("openai").__version__
     else:
         settings.setdefault("model", MODEL_ID)
         settings.setdefault("reasoning_effort", REASONING_EFFORT)
@@ -1803,7 +1810,7 @@ def audit_campaign(
                     "reason": "final_agent_is_A0_repeated_sample_variation_only",
                 }
             gate_passed = audit_decision["decision"] == "accepted"
-            genuine_worker = worker is invoke_responses
+            genuine_worker = worker in (invoke_responses, invoke_openrouter)
             audit_decision["agent_improvement_observed_on_audit"] = bool(
                 genuine_worker and not identity["retrospective_universe"]
                 and final_agent_hash != agent_hash(BASELINE_AGENT) and gate_passed
@@ -1815,7 +1822,7 @@ def audit_campaign(
 
         _event_once(journal, "campaign_finished", "complete", {
             "status": "complete", "final_agent_hash": final_agent_hash,
-            "dispatch_count": _dispatch_count(journal), "scripted_worker": worker is not invoke_responses,
+            "dispatch_count": _dispatch_count(journal), "scripted_worker": worker not in (invoke_responses, invoke_openrouter),
         })
         report = campaign_report(Path(campaign_dir))
         _write_campaign_report(Path(campaign_dir), report)
@@ -1870,11 +1877,12 @@ def campaign_report(campaign_dir: Path) -> dict[str, Any]:
                 "request_sha256": intent.get("request_sha256"),
                 "status": None if result is None else result.get("status"),
                 "usage": usage,
+                "provider_cost_usd": None if result is None else result.get("provider_cost_usd"),
                 "budget_reservation": intent.get("budget_reservation"),
                 "diagnostic": None if result is None else {
                     key: result[key] for key in (
                         "error_type", "http_status", "provider_code", "provider_status", "provider_reason",
-                        "provider_response_id", "returncode", "unexpected_events", "failure_events",
+                        "provider", "provider_response_id", "returncode", "unexpected_events", "failure_events",
                     ) if key in result
                 },
                 "usage_known": usage_known,
@@ -1969,7 +1977,7 @@ def campaign_report(campaign_dir: Path) -> dict[str, Any]:
         status = "in_progress"
     runtime_preflight = next((payload for kind, payload in payloads if kind == "runtime_preflight"), None)
     genuine = bool(
-        identity.get("worker_kind") in {"codex_cli", "openai_responses"}
+        identity.get("worker_kind") in {"codex_cli", "openai_responses", "openrouter"}
         and any(
             call["settled"]
             and call["status"] in {"complete", "malformed_response", "response_too_large"}
@@ -1999,7 +2007,10 @@ def campaign_report(campaign_dir: Path) -> dict[str, Any]:
     approval = identity.get("model_approval")
     budget_accounting = None
     if approval is not None:
+        provider_costs = [Decimal(call["provider_cost_usd"]) for call in calls if call["provider_cost_usd"] is not None]
         budget_accounting = {
+            "provider_metered_usd": str(sum(provider_costs, Decimal(0))) if len(provider_costs) == len(calls) else None,
+            "provider_metered_subtotal_usd": str(sum(provider_costs, Decimal(0))) if provider_costs else None,
             "reserved_tokens": sum(item["input_tokens"] + item["output_tokens"] for item in reservations),
             "reserved_worker_seconds": sum(item["seconds"] for item in reservations),
             "reserved_usd": str(sum(Decimal(item["cost_upper_bound_usd"]) for item in reservations)),

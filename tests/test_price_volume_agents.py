@@ -777,3 +777,59 @@ def test_complete_bar_bundle_can_run_as_labeled_retrospective_input(synthetic_re
     assert agents.campaign_report(journal_root)["evidence_scope"] == "retrospective_engineering"
     assert max(before["bars"]["date"]) == "2024-12-31"
     assert research_prefix_digest(before, "2024-12-31") == research_prefix_digest(after, "2024-12-31")
+
+
+def test_openrouter_campaign_pins_route_and_retains_provider_usage(tmp_path, monkeypatch):
+    import httpx
+    from core.price_volume_model import budget_reservation, invoke_openrouter, load_model_approval
+
+    approval_file = tmp_path / "approval.json"
+    approval_file.write_text(json.dumps({
+        "model": "openai/gpt-oss-120b", "provider": "openrouter", "endpoint": "deepinfra/bf16",
+        "input_tokens_per_call": 131072, "output_tokens_per_call": 8192, "total_tokens": 3760128,
+        "input_usd_per_million": "0.05", "output_usd_per_million": "0.25", "total_usd": "0.25",
+        "seconds_per_call": 180, "total_worker_seconds": 4860,
+    }), encoding="utf-8")
+    approval = load_model_approval(approval_file)
+    assert budget_reservation(approval, 26)["cost_upper_bound_usd"] == "0.0086016"
+    route = {
+        "tag": "deepinfra/bf16", "provider_name": "DeepInfra", "context_length": 131072,
+        "max_completion_tokens": 117964, "pricing": {"prompt": "0.000000037", "completion": "0.00000017"},
+        "supported_parameters": ["reasoning", "max_tokens", "response_format", "structured_outputs"],
+    }
+    messages = []
+
+    def handler(request):
+        if request.method == "GET":
+            assert "Authorization" not in request.headers
+            return httpx.Response(200, json={"data": {"id": approval["model"], "endpoints": [route]}})
+        packet = json.loads(request.content)
+        messages.append(packet)
+        assert request.headers["authorization"] == "Bearer offline-test-key"
+        return httpx.Response(200, json={
+            "id": "gen-test", "model": approval["model"], "provider": "DeepInfra",
+            "usage": {"prompt_tokens": 1800, "completion_tokens": 250, "cost": 0.0001091},
+            "choices": [{"finish_reason": "stop", "message": {"content": '{"checked":true}'}}],
+        })
+
+    async_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: async_client(
+        **kwargs, transport=httpx.MockTransport(handler),
+    ))
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setenv("OPENROUTER", "offline-test-key")
+    assert agents._campaign_runtime(tmp_path, invoke_openrouter, {"approval": approval})["worker_kind"] == "openrouter"
+    runtime = {"approval": approval, "reasoning_effort": "medium"}
+    result = invoke_openrouter(agents.BASELINE_AGENT, {"phase": "research"}, runtime=runtime, worker_dir=tmp_path)
+    assert result["response"] == {"checked": True}
+    assert result["provider_cost_usd"] == "0.0001091"
+    assert messages[0]["provider"] == {
+        "only": ["deepinfra/bf16"], "allow_fallbacks": False, "require_parameters": True,
+        "max_price": {"prompt": 0.05, "completion": 0.25, "request": 0},
+    }
+    assert messages[0]["tools"] == messages[0]["plugins"] == []
+    assert messages[0]["max_tokens"] == 8192
+    route["context_length"] = 262144
+    result = invoke_openrouter(agents.BASELINE_AGENT, {"phase": "research"}, runtime=runtime, worker_dir=tmp_path)
+    assert result["status"] == "worker_failed"
+    assert len(messages) == 1

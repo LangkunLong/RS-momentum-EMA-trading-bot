@@ -19,7 +19,7 @@ from core.price_volume_agents import (
     campaign_report,
     run_campaign,
 )
-from core.price_volume_model import invoke_responses, load_model_approval
+from core.price_volume_model import invoke_openrouter, invoke_responses, load_model_approval
 from core.price_volume_research import load_existing_data, prepare_research_prefix
 
 
@@ -79,7 +79,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         model_args = {}
         if getattr(args, "approval", None) is not None:
-            model_args = {"worker": invoke_responses, "runtime": {"approval": load_model_approval(args.approval)}}
+            approval = load_model_approval(args.approval)
+            worker = invoke_openrouter if approval.get("provider") == "openrouter" else invoke_responses
+            model_args = {"worker": worker, "runtime": {"approval": approval}}
         if args.command == "prepare":
             output = _safe_output(args.output, data_root=args.data_root)
             prepare_research_prefix(

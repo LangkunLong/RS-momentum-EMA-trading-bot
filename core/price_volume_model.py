@@ -1,4 +1,4 @@
-"""Tool-free Responses transport for an explicitly approved M1 campaign."""
+"""Tool-free model transports for an explicitly approved M1 campaign."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import re
 import time
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 
@@ -19,10 +20,20 @@ def load_model_approval(path: Path) -> dict[str, Any]:
         "input_usd_per_million", "output_usd_per_million", "total_usd",
         "seconds_per_call", "total_worker_seconds",
     }
+    openrouter = isinstance(approval, dict) and approval.get("provider") == "openrouter"
+    if openrouter:
+        required |= {"provider", "endpoint"}
     if not isinstance(approval, dict) or set(approval) != required:
         raise ValueError("approval must name the model and all token, cost and execution limits")
     model = approval["model"]
-    if not isinstance(model, str) or not re.fullmatch(r"[a-z0-9.\-]+-\d{4}-\d{2}-\d{2}", model):
+    if openrouter:
+        if (
+            not isinstance(model, str) or not re.fullmatch(r"[a-z0-9.-]+/[a-z0-9.-]+", model)
+            or not isinstance(approval["endpoint"], str)
+            or not re.fullmatch(r"[a-z0-9-]+/[a-z0-9./-]+", approval["endpoint"])
+        ):
+            raise ValueError("OpenRouter approval must name a model and an exact provider endpoint")
+    elif not isinstance(model, str) or not re.fullmatch(r"[a-z0-9.\-]+-\d{4}-\d{2}-\d{2}", model):
         raise ValueError("approval must pin a dated API model snapshot")
     if any(
         type(approval[key]) is not int or approval[key] <= 0
@@ -63,6 +74,166 @@ def budget_reservation(approval: dict[str, Any], prior_calls: int) -> dict[str, 
         raise CampaignBlocked("approved worker token, cost or execution budget cannot reserve the next call")
     return {"input_tokens": inputs, "output_tokens": outputs, "cost_upper_bound_usd": str(cost), "seconds": seconds}
 
+
+
+def _openrouter_key() -> str:
+    primary = os.getenv("OPENROUTER_API_KEY")
+    alternate = os.getenv("OPENROUTER")
+    if primary and alternate and primary != alternate:
+        raise ValueError("OPENROUTER_API_KEY and OPENROUTER identify different credentials")
+    if not (primary or alternate):
+        raise ValueError("an OpenRouter inference key is required")
+    return primary or alternate
+
+
+def _openrouter_route(endpoint_catalog: dict[str, Any], approval: dict[str, Any]) -> str:
+    data = endpoint_catalog["data"]
+    routes = [entry for entry in data["endpoints"] if entry.get("tag") == approval["endpoint"]]
+    if data["id"] != approval["model"] or len(routes) != 1:
+        raise ValueError("the approved model/provider route is unavailable")
+    route = routes[0]
+    supported = set(route.get("supported_parameters") or ())
+    if not {"max_tokens", "response_format", "structured_outputs", "reasoning"} <= supported:
+        raise ValueError("the approved route lacks the campaign response and token controls")
+    inputs, outputs = route["context_length"], route["max_completion_tokens"]
+    if (
+        type(inputs) is not int or not 0 < inputs <= approval["input_tokens_per_call"]
+        or type(outputs) is not int or outputs < approval["output_tokens_per_call"]
+    ):
+        raise ValueError("the approved route context or completion envelope changed")
+    pricing = route["pricing"]
+    for key, cap in (("prompt", "input_usd_per_million"), ("completion", "output_usd_per_million")):
+        price = Decimal(pricing[key]) * 1_000_000
+        if not price.is_finite() or not 0 <= price <= Decimal(approval[cap]):
+            raise ValueError("the approved route price exceeds its reservation")
+    return route["provider_name"]
+
+
+def invoke_openrouter(agent, request, *, runtime, worker_dir) -> dict[str, Any]:
+    """Make one tool-free request on an exact OpenRouter route with no paid fallback."""
+    import httpx
+
+    from core.price_volume_agents import MAX_RESPONSE_BYTES, _worker_schema_for_request, canonical_json_bytes
+
+    approval = runtime["approval"]
+    seconds = approval["seconds_per_call"]
+    started = monotonic()
+
+    async def complete():
+        async with httpx.AsyncClient(base_url="https://openrouter.ai/api/v1/", timeout=seconds) as client:
+            catalog = await client.get(f"models/{approval['model']}/endpoints")
+            catalog.raise_for_status()
+            provider = _openrouter_route(catalog.json(), approval)
+            response = await client.post(
+                "chat/completions",
+                headers={"Authorization": f"Bearer {_openrouter_key()}"},
+                json={
+                    "model": approval["model"],
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": (
+                                "Act as a trading-strategy researcher. Apply the supplied agent instruction "
+                                "and notes to the request. Follow the fixed experiment contract and response "
+                                "schema. Return a single structured response using only the supplied evidence."
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": canonical_json_bytes({"agent": agent, "request": request}).decode("utf-8"),
+                        },
+                    ],
+                    "provider": {
+                        "only": [approval["endpoint"]],
+                        "allow_fallbacks": False,
+                        "require_parameters": True,
+                        "max_price": {
+                            "prompt": float(approval["input_usd_per_million"]),
+                            "completion": float(approval["output_usd_per_million"]),
+                            "request": 0,
+                        },
+                    },
+                    "response_format": {"type": "json_schema", "json_schema": {
+                        "name": "m1_research_response", "strict": True, "schema": _worker_schema_for_request(request),
+                    }},
+                    "reasoning": {"effort": runtime["reasoning_effort"], "exclude": True},
+                    "max_tokens": approval["output_tokens_per_call"],
+                    "usage": {"include": True},
+                    "tools": [],
+                    "plugins": [],
+                },
+            )
+            response.raise_for_status()
+            payload = response.json()
+            result = {
+                "status": "worker_failed", "usage": None,
+                "provider_response_id": payload.get("id"), "provider": payload.get("provider"),
+            }
+            if payload.get("model") != approval["model"] or payload.get("provider") != provider:
+                return {**result, "provider_reason": "unexpected_model_or_provider"}
+            usage = payload.get("usage")
+            if not isinstance(usage, dict):
+                return {**result, "provider_reason": "missing_usage"}
+            details = usage.get("prompt_tokens_details") or {}
+            input_tokens, output_tokens = usage.get("prompt_tokens"), usage.get("completion_tokens")
+            cached = details.get("cached_tokens", 0)
+            if (
+                type(input_tokens) is not int or input_tokens < 0
+                or type(output_tokens) is not int or output_tokens < 0
+                or type(cached) is not int or not 0 <= cached <= input_tokens
+            ):
+                return {**result, "provider_reason": "invalid_usage"}
+            result["usage"] = {
+                "input_tokens": input_tokens, "output_tokens": output_tokens, "cached_input_tokens": cached,
+            }
+            cost_value = usage.get("cost")
+            if type(cost_value) not in (int, float):
+                return {**result, "provider_reason": "missing_provider_cost"}
+            cost = Decimal(str(cost_value))
+            if not cost.is_finite() or cost < 0:
+                return {**result, "provider_reason": "invalid_provider_cost"}
+            result["provider_cost_usd"] = str(cost)
+            reservation = budget_reservation(approval, 0)
+            if (
+                input_tokens > reservation["input_tokens"] or output_tokens > reservation["output_tokens"]
+                or cost > Decimal(reservation["cost_upper_bound_usd"])
+            ):
+                return {**result, "status": "budget_violation"}
+            choices = payload.get("choices")
+            if not isinstance(choices, list) or len(choices) != 1:
+                return {**result, "provider_reason": "unexpected_choice_count"}
+            choice = choices[0]
+            finish = choice.get("finish_reason")
+            if finish == "length":
+                return {**result, "status": "response_too_large"}
+            message = choice.get("message") or {}
+            if finish != "stop" or message.get("tool_calls"):
+                return {**result, "provider_reason": finish}
+            content = message.get("content")
+            if not isinstance(content, str):
+                return {**result, "status": "missing_final_message"}
+            if len(content.encode("utf-8")) > MAX_RESPONSE_BYTES:
+                return {**result, "status": "response_too_large"}
+            result["response_text"] = content
+            try:
+                result.update(status="complete", response=json.loads(content))
+            except ValueError:
+                result["status"] = "malformed_response"
+            return result
+
+    async def bounded():
+        return await asyncio.wait_for(complete(), timeout=seconds)
+
+    try:
+        result = asyncio.run(bounded())
+    except TimeoutError:
+        result = {"status": "timeout", "usage": None}
+    except httpx.HTTPStatusError as exc:
+        result = {"status": "worker_failed", "usage": None, "http_status": exc.response.status_code}
+    except Exception as exc:
+        result = {"status": "worker_failed", "usage": None, "error_type": type(exc).__name__}
+    result["elapsed_seconds"] = monotonic() - started
+    return result
 
 def invoke_responses(agent, request, *, runtime, worker_dir) -> dict[str, Any]:
     """Perform one counted structured response with no tools, server memory or retries."""
