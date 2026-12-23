@@ -25,11 +25,11 @@ The trading bot is the first real-world application of a broader autonomous syst
 | Milestone | Status |
 | --- | --- |
 | [#168: Establish a functioning research loop (M1)](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/168) | Operational; independent acceptance review pending |
-| [#171: Improve experimental diagnostics and evidence-driven research](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/171) | In progress |
+| [#171: Improve experimental diagnostics and evidence-driven research](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/171) | Feedback baseline merged; broader retrieval remains open |
 | [#172: Evaluate GEPA for researcher optimization](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/172) | Candidate experiment, not a commitment |
 | [#173: Simplify the active repository](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/173) | Cleanup merged |
 | Broader research capabilities and long-horizon context | Planned |
-| Forward-market research and continual adaptation | Planned |
+| [Forward-market research](docs/current-research/price-volume-shadow.md) | Bounded observation and simulation with frozen A0 |
 | Independently validated paper-trading integration | Planned |
 | Reusable optimization components and a second application | Planned, where justified by evidence |
 
@@ -37,7 +37,7 @@ The trading bot is the first real-world application of a broader autonomous syst
 
 M1 is a working, bounded historical research loop: a deterministic price/volume evaluator, a single research controller, an approved OpenRouter model transport, and an append-only SQLite campaign journal. A real model-authored campaign demonstrated hypothesis generation, experimental evaluation, and feedback-informed refinement. The attempted revision of the research policy was rejected, so the original researcher (A0) remains the baseline. Sustained researcher self-improvement, live-market adaptation, and trading performance that generalizes have not yet been demonstrated.
 
-The current implementation performs historical simulation only; it does not place broker orders. Live-market observation, paper trading, strategy promotion, and any eventual live-capital deployment require separate validation and explicit approval. The frozen M1 selection and audit rules remain unchanged.
+The forward workflow freezes the cohort, market feed, and prospective window. It uses M1's frozen A0 to propose one policy change and the deterministic evaluator to compare it with P0 and a seeded control. A follow-up can use receipt-linked diagnostics from the preceding settled trial. Research memory (#171) and researcher self-improvement (#172) remain separate workstreams.
 
 The [M1 closeout](docs/current-research/m1-closeout.md) records what the historical campaign established and its limits. Its frozen campaign source is [`70d4b1d8d362ecc8c1178373b34faf3795407492`](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/tree/70d4b1d8d362ecc8c1178373b34faf3795407492); the retrospective complete-bar ticker selection limits conclusions about performance or researcher improvement. See the [operating guide](docs/current-research/m1-operation.md) for the chronology, contracts, approvals, and evidence requirements. The [design](docs/current-research/price-volume-m1-spec.md) and [implementation plan](docs/current-research/price-volume-m1-implementation-plan.md) are historical documents and may describe superseded arrangements.
 
@@ -83,6 +83,7 @@ Use `prepare` to create a separate pre-audit prefix; see the [operating guide](d
 - `core/price_volume_agents.py`: controller, campaign journal, validation and evidence lineage.
 - `core/price_volume_research.py` and `core/backtest_fills.py`: data verification, causal evaluator and fill costs.
 - `core/price_volume_model.py`: bounded OpenRouter and OpenAI transports.
+- `price_volume_shadow.py`: prepare the evidence, preregister one proposal, collect observations, simulate, and inspect results.
 - `scripts/`: complete-bar derivation and offline scripted demonstration.
 - `tests/`: synthetic fixtures and M1 evaluator, controller and dataset-builder tests.
 
