@@ -78,10 +78,10 @@ The deterministic evaluator, underlying data, versioned objectives, independent 
 | Milestone / workstream | Status and next action |
 | --- | --- |
 | [#168: Establish a functioning research loop (M1)](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/168) | Operational; independent acceptance of frozen campaign evidence pending |
-| [#173: Simplify the active repository](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/173) | Cleanup merged |
+| [#173: Simplify the active repository](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/173) | **Closed — completed** |
 | [#171: Diagnostics, memory and context](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/171) | Diagnostics, cross-session memory and receipt reuse merged; real-model reuse/restart feasibility shown, efficiency advantage unproven |
-| [#177: Strategy scoring and risk-aware evaluation](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/177) | [Research delivered](docs/current-research/strategy-scoring-177/README.md); experimental receipt-only feedback contract to implement in #179 |
-| [#178: Researcher evaluation and fitness](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/178) | [Research delivered](docs/current-research/researcher-evaluation.md); four paired A0 replications tied; episode measurement contract to implement in #179 |
+| [#177: Strategy scoring and risk-aware evaluation](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/177) | **Closed — [research completed](docs/current-research/strategy-scoring-177/README.md)**; experimental receipt-only feedback contract to implement in #179 |
+| [#178: Researcher evaluation and fitness](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/178) | **Closed — [research completed](docs/current-research/researcher-evaluation.md)**; four paired A0 replications tied; episode measurement contract to implement in #179 |
 | [#179: Integrated inner-loop researcher](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/179) | **Next implementation milestone:** shared fixed-P0 / chained runner, #177 strategy feedback, #178 episode evaluation, action grounding, deterministic replay and bounded smoke plan; no new indicators |
 | [#172: Researcher optimization (GEPA vs M1)](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/172) | Multi-generation adapter merged; [historical comparison inconclusive and paused](docs/current-research/gepa-comparison.md#historical-results-and-pause) pending #179 validation and updated comparison approval |
 | Broader strategy grammar / combined improvements | Deferred until the inner loop works reliably and subsequent comparisons justify expansion |
@@ -89,7 +89,7 @@ The deterministic evaluator, underlying data, versioned objectives, independent 
 | Independently validated paper-trading integration | Planned; separately authorized |
 | Reusable autonomous systems optimization framework | Planned after end-to-end evidence; second non-trading test environment where justified |
 
-**Next: #179 Stage 1.** Deliver one shared, versioned runner with frozen A0, controlled multi-step exploration, receipt-grounded hypotheses, signed strategy feedback and best eligible achieved improvement within a fixed budget. Require an end-to-end known-answer synthetic demonstration, restart/replay tests and a review-ready real-model smoke plan. Keep memory treatment fixed for initial comparisons, preserve M1's original scoring and receipts, and require separate inference approval. Resume #172 only after inner-loop readiness and review of the optimizer comparison; defer new indicators and live integration.
+**Next: #179 Stage 1.** Keep the existing 90-configuration grammar; change the exploration process so multiple isolated edits can accumulate. Deliver one shared, versioned runner with frozen A0, controlled multi-step exploration, receipt-grounded hypotheses, signed strategy feedback and best eligible achieved improvement within a fixed budget. Require an end-to-end known-answer synthetic demonstration, restart/replay tests and a review-ready real-model smoke plan. Keep memory treatment fixed for initial comparisons, preserve M1's original scoring and receipts, and require separate inference approval. Resume #172 only after inner-loop readiness and review of the optimizer comparison; defer new indicators and live integration.
 
 ## Current implementation
 
