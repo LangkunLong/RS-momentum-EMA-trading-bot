@@ -282,6 +282,8 @@ def invoke_openrouter(agent, request, *, runtime, worker_dir) -> dict[str, Any]:
         retry_after = exc.response.headers.get("retry-after", "")
         if retry_after.isdigit() and len(retry_after) <= 8:
             result["retry_after_seconds"] = int(retry_after)
+        if exc.response.headers.get("x-should-retry", "").strip().lower() == "false":
+            result["retry_allowed"] = False
     except Exception as exc:
         result = {"status": "worker_failed", "usage": None, "error_type": type(exc).__name__}
     result["elapsed_seconds"] = monotonic() - started
