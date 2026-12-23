@@ -759,6 +759,7 @@ def _dispatch_once(
     runtime: dict[str, Any],
     worker: Callable[..., dict[str, Any]],
     comparison_limit: int | None = None,
+    before_dispatch: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     settled, reserved, intent = _call_events(journal, call_id)
     request_bytes = canonical_json_bytes(request)
@@ -801,6 +802,8 @@ def _dispatch_once(
             "status": "blocked_model_budget", "reason": str(exc), "call_id": call_id,
         })
         raise
+    if before_dispatch is not None:
+        before_dispatch()
     if not reserved:
         journal.append("reserved", {"call_id": call_id, "request_sha256": hashlib.sha256(request_bytes).hexdigest()})
     # This transaction is durable before the worker process or callable begins.

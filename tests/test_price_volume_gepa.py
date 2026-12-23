@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 import core.price_volume_agents as m1
+import core.price_volume_gepa as study
 from core.price_volume_gepa import (
     SEARCH_EPISODES,
     SELECTION,
@@ -189,18 +190,22 @@ def test_openrouter_comparison_enforces_explicit_global_reservation_and_routes_b
     budget = SearchBudget(2, 1)
     max_calls = sum(budget.dispatch_limits().values())
     assert max_calls == 76
+    reserved_calls = max_calls + 5
     approval_file = tmp_path / "approval.json"
     approval_file.write_text(json.dumps({
         "model": "openai/test-model", "provider": "openrouter", "endpoint": "test/provider",
         "model_snapshot": "openai/test-model-20250101",
         "input_tokens_per_call": 32_768, "output_tokens_per_call": 1_024,
-        "total_tokens": max_calls * (32_768 + 1_024), "seconds_per_call": 10, "total_worker_seconds": max_calls * 10,
+        "total_tokens": reserved_calls * (32_768 + 1_024), "seconds_per_call": 10,
+        "total_worker_seconds": reserved_calls * 10, "prior_dispatch_intents": 5,
         "input_usd_per_million": "1", "output_usd_per_million": "1", "total_usd": "3",
     }), encoding="utf-8")
-    approval = load_model_approval(approval_file)
+    with pytest.raises(ValueError, match="27 approved intents"):
+        load_model_approval(approval_file)
+    approval = load_model_approval(approval_file, comparison=True)
     options = {"seed": 172, "feedback": "enriched", "budget": budget, "reflection": "m1"}
     with pytest.raises(m1.CampaignBlocked, match="budget cannot reserve"):
-        comparison_plan(prepared, approval={**approval, "total_worker_seconds": max_calls * 10 - 1}, **options)
+        comparison_plan(prepared, approval={**approval, "total_worker_seconds": reserved_calls * 10 - 1}, **options)
     plan, _ = comparison_plan(prepared, approval=approval, **options)
     output = tmp_path / "comparison"
     with pytest.raises(m1.CampaignBlocked, match="approved plan digest"):
@@ -223,6 +228,8 @@ def test_openrouter_comparison_enforces_explicit_global_reservation_and_routes_b
         assert body["provider"]["allow_fallbacks"] is False
         assert body["tools"] == body["plugins"] == []
         packet = json.loads(body["messages"][1]["content"])
+        if packet["request"]["phase"] != "self_revision":
+            assert "under 1,000 characters" in packet["request"]["evidence_guidance"]
         content = synthetic_worker(**packet, runtime=None, worker_dir=None)["response"]
         messages.append(packet["request"])
         return httpx.Response(200, json={
@@ -245,3 +252,23 @@ def test_openrouter_comparison_enforces_explicit_global_reservation_and_routes_b
     assert len(revisions) == 4 and len({request["revision_task"] for request in revisions}) == 1
     assert report["arms"]["gepa"]["metered_cost_usd"] == "0.0130"
     assert report["arms"]["gepa"]["unknown_cost_dispatches"] == 0
+
+
+def test_dispatch_pacer_spaces_calls_by_start_time(monkeypatch):
+    now = 100
+    pauses = []
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+        pauses.append(seconds)
+
+    monkeypatch.setattr(study, "monotonic", lambda: now)
+    monkeypatch.setattr(study, "sleep", advance)
+    before_dispatch = study._dispatch_pacer(22)
+    before_dispatch()
+    now += 8
+    before_dispatch()
+    now += 30
+    before_dispatch()
+    assert pauses == [14]

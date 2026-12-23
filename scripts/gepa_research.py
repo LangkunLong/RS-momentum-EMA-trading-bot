@@ -58,6 +58,7 @@ def main(argv=None):
         command.add_argument("--gepa-reflection", choices=("reflective", "m1"), default="reflective")
         command.add_argument("--generations", type=int, default=2)
         command.add_argument("--mutations", type=int, default=2)
+        command.add_argument("--dispatch-interval-seconds", type=int, default=0)
         if name == "synthetic":
             command.add_argument("--output", required=True, type=Path)
         else:
@@ -86,7 +87,7 @@ def main(argv=None):
             votes = args.reviews and json.loads(args.reviews.read_text(encoding="utf-8"))
             result = hypothesis_review(args.output, votes)
         elif args.command.startswith("holdout-"):
-            approval = load_model_approval(args.approval)
+            approval = load_model_approval(args.approval, comparison=True)
             inputs = [(Episode(f"holdout-{i}", start, end), Path(root))
                       for i, (start, end, root) in enumerate(args.episode, 1)]
             if args.command == "holdout-plan":
@@ -97,7 +98,8 @@ def main(argv=None):
                                      approved_plan_sha256=args.approved_plan_sha256)
         else:
             options = {"seed": args.seed, "feedback": args.feedback, "reflection": args.gepa_reflection,
-                       "budget": SearchBudget(args.generations, args.mutations)}
+                       "budget": SearchBudget(args.generations, args.mutations),
+                       "dispatch_interval_seconds": args.dispatch_interval_seconds}
             if args.command == "synthetic":
                 output.mkdir(parents=True)
                 source, data_root = output / "synthetic-source", output / "search-input"
@@ -111,7 +113,7 @@ def main(argv=None):
                     output / "independent", output / "comparison", [(unseen, prefix)], worker=synthetic_worker,
                 )
             else:
-                approval = load_model_approval(args.approval)
+                approval = load_model_approval(args.approval, comparison=True)
                 if args.command == "plan":
                     plan, _ = comparison_plan(args.data_root, approval=approval, **options)
                     result = {"plan": plan, "plan_sha256": content_hash(plan)}

@@ -10,13 +10,14 @@ from decimal import Decimal
 from functools import partial
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 from typing import Any
 
 import pandas as pd
 
 import core.price_volume_agents as m1
 from core.price_volume_diagnostics import project_receipt
+from core.price_volume_feedback import EVIDENCE_GUIDANCE
 from core.price_volume_model import _openrouter_schema, budget_reservation, invoke_openrouter
 from core.price_volume_research import (
     PolicySpec,
@@ -137,7 +138,7 @@ def _versions() -> dict[str, str]:
 def _source_hashes(synthetic: bool) -> dict[str, str]:
     sources = (
         "core/price_volume_gepa.py", "core/price_volume_gepa_review.py", "core/price_volume_diagnostics.py",
-        "core/price_volume_feedback_report.py", "scripts/gepa_research.py",
+        "core/price_volume_feedback.py", "core/price_volume_feedback_report.py", "scripts/gepa_research.py",
     )
     if synthetic:
         sources += ("scripts/m1_offline_demo.py",)
@@ -147,6 +148,7 @@ def _source_hashes(synthetic: bool) -> dict[str, str]:
 def comparison_plan(
     data_root: Path, *, seed: int, feedback: str, approval: dict[str, Any] | None,
     budget: SearchBudget = SearchBudget(), reflection: str = "reflective",
+    dispatch_interval_seconds: int = 0,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Verify input boundaries and describe exactly what an operator would authorize."""
     versions = _versions()
@@ -154,6 +156,8 @@ def comparison_plan(
         raise ValueError("use a nonnegative 32-bit seed and aggregate or enriched feedback")
     if reflection not in ("reflective", "m1"):
         raise ValueError("reflection must be reflective or m1")
+    if type(dispatch_interval_seconds) is not int or dispatch_interval_seconds < 0:
+        raise ValueError("dispatch interval must be a nonnegative number of whole seconds")
     dispatch_limits = budget.dispatch_limits()
     reservation = _reservation(approval, sum(dispatch_limits.values()))
     data = {episode.name: _load_episode(data_root / episode.name, episode) for episode in SEARCH_EPISODES}
@@ -173,6 +177,7 @@ def comparison_plan(
         "search": asdict(budget) | {"gepa_reflection": reflection, "candidate_selection": "pareto",
                                     "sampling": "independent", "acceptance": "strict_improvement"},
         "max_dispatches": dispatch_limits,
+        "dispatch_interval_seconds": dispatch_interval_seconds,
         "max_scenario_backtests_per_arm": (2 + 4 * (1 + budget.challengers)) * len(SEARCH_EPISODES),
         "panels": [_episode_identity(episode, data[episode.name]) for episode in SEARCH_EPISODES],
         "a0_sha256": m1.agent_hash(m1.BASELINE_AGENT),
@@ -208,6 +213,7 @@ class ResearchEpisodes:
     def __init__(
         self, journal: m1.CampaignJournal, data: dict, *, tasks: tuple[Episode, ...],
         feedback: str, runtime: dict, worker: Callable, episodes_per_task: int, dispatch_limit: int,
+        before_dispatch: Callable[[], None] | None = None,
     ):
         self.journal = journal
         self.data = data
@@ -217,7 +223,7 @@ class ResearchEpisodes:
         self.worker = worker
         self.counts = dict.fromkeys(self.tasks, 0)
         self.episodes_per_task = episodes_per_task
-        self.dispatch = partial(m1._dispatch_once, comparison_limit=dispatch_limit)
+        self.dispatch = partial(m1._dispatch_once, comparison_limit=dispatch_limit, before_dispatch=before_dispatch)
         self.baselines: dict[str, tuple[dict, dict | None]] = {}
         self.observations: dict[tuple[str, str], dict] = {}
         self.seen_policies: dict[tuple[str, str], str] = {}
@@ -267,6 +273,7 @@ class ResearchEpisodes:
             }
             if diagnostics is not None:
                 fields["baseline_diagnostics"] = diagnostics
+            fields["evidence_guidance"] = EVIDENCE_GUIDANCE + " Aim for a rationale of at most 600 characters."
             request = m1._context(fields)
             call_id = f"{episode_id}:proposal:{slot}"
             proposal = m1._research_call(
@@ -603,10 +610,25 @@ def _arm_runtime(runtime, prior_dispatches):
     return {**runtime, "approval": {**approval, "prior_dispatch_intents": prior_dispatches}}
 
 
+def _dispatch_pacer(interval: int) -> Callable[[], None]:
+    next_start = monotonic()
+
+    def before_dispatch():
+        nonlocal next_start
+        wait = next_start - monotonic()
+        if wait > 0:
+            sleep(wait)
+        next_start = monotonic() + interval
+
+    return before_dispatch
+
+
 def _run_arms(output, plan, data, tasks, repeats, worker, runtime, operate):
     digest = m1.content_hash(plan)
     output.mkdir(parents=True)
     report = {"plan": plan, "plan_sha256": digest, "arms": {}, "status": "incomplete"}
+    interval = plan.get("dispatch_interval_seconds", 0)
+    before_dispatch = _dispatch_pacer(interval) if interval else None
     with m1.campaign_lock(output):
         reserved_before = (plan["approval"] or {}).get("prior_dispatch_intents", 0)
         try:
@@ -619,6 +641,7 @@ def _run_arms(output, plan, data, tasks, repeats, worker, runtime, operate):
                 episodes = ResearchEpisodes(
                     journal, data, tasks=tasks, feedback=plan["feedback"], runtime=arm_runtime, worker=worker,
                     episodes_per_task=repeats, dispatch_limit=dispatch_limit,
+                    before_dispatch=before_dispatch,
                 )
                 decision = {}
                 try:
@@ -641,11 +664,12 @@ def _run_arms(output, plan, data, tasks, repeats, worker, runtime, operate):
 def run_comparison(
     output: Path, data_root: Path, *, seed: int = 172, feedback: str = "enriched",
     budget: SearchBudget = SearchBudget(), reflection: str = "reflective",
+    dispatch_interval_seconds: int = 0,
     approval: dict[str, Any] | None = None, approved_plan_sha256: str | None = None,
     worker: Callable | None = None,
 ) -> dict[str, Any]:
     plan, data = comparison_plan(data_root, seed=seed, feedback=feedback, approval=approval,
-                                 budget=budget, reflection=reflection)
+                                 budget=budget, reflection=reflection, dispatch_interval_seconds=dispatch_interval_seconds)
     output = output.resolve()
     _separate_output(output, data_root.resolve())
     worker, runtime = _worker_runtime(plan, approved_plan_sha256, worker)

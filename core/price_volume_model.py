@@ -14,7 +14,7 @@ from time import monotonic
 from typing import Any
 
 
-def load_model_approval(path: Path) -> dict[str, Any]:
+def load_model_approval(path: Path, *, comparison: bool = False) -> dict[str, Any]:
     approval = json.loads(path.read_text(encoding="utf-8"))
     required = {
         "model", "input_tokens_per_call", "output_tokens_per_call", "total_tokens",
@@ -57,7 +57,7 @@ def load_model_approval(path: Path) -> dict[str, Any]:
     generations = approval.get("revision_generations", 3)
     if type(prior) is not int or prior < 0 or type(generations) is not int or not 1 <= generations <= 3:
         raise ValueError("approval must have nonnegative prior intents and one to three revision generations")
-    if prior + (12 + 5 * generations) > 27:
+    if not comparison and prior + (12 + 5 * generations) > 27:
         raise ValueError("the planned campaign does not fit within the 27 approved intents including prior runs")
     for key in ("input_usd_per_million", "output_usd_per_million", "total_usd"):
         if not isinstance(approval[key], str):
@@ -275,7 +275,13 @@ def invoke_openrouter(agent, request, *, runtime, worker_dir) -> dict[str, Any]:
     except TimeoutError:
         result = {"status": "timeout", "usage": None}
     except httpx.HTTPStatusError as exc:
-        result = {"status": "worker_failed", "usage": None, "http_status": exc.response.status_code}
+        result = {
+            "status": "worker_failed", "usage": None, "http_status": exc.response.status_code,
+            "http_method": exc.request.method,
+        }
+        retry_after = exc.response.headers.get("retry-after", "")
+        if retry_after.isdigit() and len(retry_after) <= 8:
+            result["retry_after_seconds"] = int(retry_after)
     except Exception as exc:
         result = {"status": "worker_failed", "usage": None, "error_type": type(exc).__name__}
     result["elapsed_seconds"] = monotonic() - started

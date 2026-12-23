@@ -59,6 +59,8 @@ python -m scripts.gepa_research review --output "$new_search_output" --reviews "
 
 The OpenRouter endpoint catalog listed `moonshotai/kimi-k3.1-pro-20261023` on `wafer/us`, with structured output, reasoning, and completion controls. A draft for 128 dispatches at price ceilings of $0.23 per million input tokens and $9.00 per million output tokens reserves 1,048,576 input tokens and 4,096 output tokens per call, up to 90 worker seconds per call, 134,742,016 tokens, 11,520 worker seconds, and $35.58866944 in total. The existing transport reserves the route's full published input context. The plan digest binds the input hashes, source and runtime, route, prompt mode, and budget. A route check and the prepared data hashes must be confirmed before the operator approves the digest. A timeout or unknown usage halts the comparison and leaves a partial, journal-backed report. The output directory is single-use.
 
+For a new comparison after a rate limit, pass `--dispatch-interval-seconds` to both `plan` and `run` to space dispatch starts across all arms. Include earlier dispatch intents in the approval's `prior_dispatch_intents` when using the same aggregate budget. An unresolved intent from the previous comparison stays in its original journal.
+
 After search researchers are frozen, plan the separately budgeted independent evaluation. Use a prepared chronological prefix per episode and repeat `--episode START END PREFIX` for additional unseen episodes.
 
 ```sh
