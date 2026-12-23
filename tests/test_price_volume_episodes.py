@@ -150,10 +150,14 @@ def test_all_prior_parents_and_grounding_keep_measured_strategy_credit(tmp_path,
             response["parent_policy_hash"] = requests[1]["sequential_feedback"]["candidate_policy_hash"]
             response["grounding"]["predicted_parent_policy_hash"] = response["parent_policy_hash"]
             response["grounding"]["prior_tested_field"] = "breakout_sessions"
+            response["prediction"]["rationale"] = "Testing exit_sessions=5 should avoid the reversal."
+            response["grounding"]["predicted_changes"] = {"exit_sessions": 5}
+        elif request["proposal_index"] == 4:
+            response["grounding"]["prior_tested_field"] = "exit_sessions"
         return result
 
-    report = _run(tmp_path, prefix, worker=worker)
-    first, branch, third = report["experiments"]
+    report = _run(tmp_path, prefix, slots=4, worker=worker)
+    first, branch, third, fourth = report["experiments"]
     assert third["parent_policy_hash"] == first["candidate_policy_hash"]
     assert branch["actual_change"]["field"] == "exit_sessions"
     assert branch["p0_score"]["measured_gain_pass"] is True
@@ -161,8 +165,14 @@ def test_all_prior_parents_and_grounding_keep_measured_strategy_credit(tmp_path,
     assert branch["grounding"] == {
         "flags": ["prediction_action_mismatch", "prose_mentions_other_setting"], "learning_evidence": "flagged_for_review",
     }
-    assert third["grounding"]["flags"] == ["prior_action_interpretation_mismatch"]
+    assert third["actual_change"]["field"] == "breakout_sessions"
+    assert third["p0_score"]["legacy_m1_utility"] is not None
+    assert third["grounding"]["flags"] == [
+        "prediction_action_mismatch", "prior_action_interpretation_mismatch", "prose_mentions_other_setting",
+    ]
+    assert fourth["grounding"]["flags"] == ["prior_action_interpretation_mismatch"]
     assert requests[2]["sequential_feedback"]["actual_change"]["field"] == "exit_sessions"
+    assert requests[3]["sequential_feedback"]["actual_change"]["field"] == "breakout_sessions"
     assert "rationale" not in requests[2]["sequential_feedback"]["prediction"]
     assert "breakout_sessions=40" not in m1.canonical_json_bytes(requests[2]).decode()
     assert report["researcher_evaluation"]["best_eligible_m1_gain"] == branch["p0_score"]["legacy_m1_utility"]
