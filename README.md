@@ -26,7 +26,7 @@ The trading bot is the first real-world application of a broader autonomous syst
 | --- | --- |
 | [#168: Establish a functioning research loop (M1)](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/168) | Operational; independent acceptance review pending |
 | [#171: Improve experimental diagnostics and evidence-driven research](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/171) | Feedback baseline merged; broader retrieval remains open |
-| [#172: Evaluate GEPA for researcher optimization](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/172) | [Synthetic adapter and comparison protocol](docs/current-research/gepa-comparison.md) |
+| [#172: Evaluate GEPA for researcher optimization](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/172) | [Paused after historical evaluation](docs/current-research/gepa-comparison.md#historical-results-and-pause) |
 | [#173: Simplify the active repository](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/173) | Cleanup merged |
 | Broader research capabilities and long-horizon context | Planned |
 | [Forward-market research](docs/current-research/price-volume-shadow.md) | Bounded observation and simulation with frozen A0 |

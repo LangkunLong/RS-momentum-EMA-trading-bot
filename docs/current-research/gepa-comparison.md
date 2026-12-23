@@ -17,7 +17,7 @@ python -m scripts.gepa_research synthetic --gepa-reflection m1 --output "$new_pr
 python -m pytest -q --no-cov -m 'not integration'
 ```
 
-The pinned engine runs on M1's deterministic synthetic fixture at seed 172. It produced two siblings from A0, then one descendant from each sibling. The native parent indices were `[[null], [0], [0], [2], [1]]`. Best selection fitness rose from 0.939 to 1.811 percentage points over the two generations. The observed work was 40 proposal and four reflection calls for GEPA, 32 and four for M1, and 40 and zero for A0. M1 skipped one previously tried researcher. GEPA counted 24 metric evaluations, including eight cached parent episodes with no additional proposal dispatch. A separate synthetic evaluation loaded the frozen researcher for each arm and ran one episode after search. M1 and GEPA each scored 1.593 percentage points and A0 scored zero. The scripted hypotheses verify lineage, replay, accounting, and data separation. Real model quality and historical utility remain open.
+The pinned engine runs on M1's deterministic synthetic fixture at seed 172. It produced two siblings from A0, then one descendant from each sibling. The native parent indices were `[[null], [0], [0], [2], [1]]`. Best selection fitness rose from 0.939 to 1.811 percentage points over the two generations. The observed work was 40 proposal and four reflection calls for GEPA, 32 and four for M1, and 40 and zero for A0. M1 skipped one previously tried researcher. GEPA counted 24 metric evaluations, including eight cached parent episodes with no additional proposal dispatch. A separate synthetic evaluation loaded the frozen researcher for each arm and ran one episode after search. M1 and GEPA each scored 1.593 percentage points and A0 scored zero. The scripted hypotheses verify lineage, replay, accounting, and data separation.
 
 ## Historical comparison protocol
 
@@ -69,4 +69,18 @@ python -m scripts.gepa_research holdout-plan --search "$new_search_output"   --e
 python -m scripts.gepa_research holdout-run --search "$new_search_output"   --episode "$start" "$end" "$heldout_prefix" --approval "$heldout_approval"   --approved-plan-sha256 "$approved_heldout_digest" --output "$new_heldout_output"
 ```
 
-The workspace verification used synthetic data and mocked API requests. Historical search awaits the real 2021–2022 bundle and explicit budget approval. Keep M1 in service while the paired historical and independent results are pending.
+## Historical results and pause
+
+The 2021–2022 OpenRouter comparison was completed from metered checkpoints after provider interruptions. A0 averaged 2.84 percentage points of selection utility across four frozen-prompt draws, ranging from 1.78 to 4.11. M1 and GEPA both retained A0, scoring 1.07 and 2.08 percentage points respectively on their own frozen-prompt draws. M1's first rewrite gained 0.715 percentage points on selection and exceeded its token gate with 21,484 tokens against a limit of 17,481.25. All three GEPA reflection responses reached the 2,240-output-token cap before a valid rewrite was available. Provider routing between Wafer and KT and uneven achieved budgets limit comparisons between arms. [Comparison details on issue #172](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/172#issuecomment-7983600248)
+
+| Arm | Valid proposals | Reflection calls | Refuted predictions | Repeated policies on the same episode | Metered tokens | Executed scenario backtests | Metered cost |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A0 | 32 | 0 | 13 | 14 | 131,393 | 44 | $0.2530 |
+| M1 | 24 | 3 | 18 | 5 | 128,354 | 46 | $0.2927 |
+| GEPA | 8 | 3 | 5 | 0 | 54,516 | 24 | $0.1607 |
+
+All 64 proposals validated. The refutation counts are measured prediction outcomes. The blinded hypothesis-quality rubric still requires reviewer ratings to identify useful refutations. The completed arms account for 70 metered calls and $0.7063932592. The reconciled provider journals recorded 86 dispatch intents and $0.7521098932 in metered cost. The completed report plan digest is `34067c9b841aa8dc10c4a91059969a1baab1bf4db8c1c91ef0525c398772d816`.
+
+The GEPA-only KT follow-up reused eight metered A0 proposals and completed two native generations. Both reflection responses returned valid rewrites, using 859 and 546 output tokens. Each rewrite tied A0 at zero utility on both 2021 development halves and was pruned before 2022 selection. A0 remained selected with its reused 2022 score of 2.386 percentage points. One revised researcher proposed a higher volume threshold that improved base CAGR by 17.69 percentage points. Its maximum drawdown rose from 18.33% to 22.29%, yielding zero utility under the drawdown guard. The follow-up made ten new calls and executed four new scenario backtests for $0.0410366 in metered inference. Its plan digest is `76b100aafc42fb950be9fa2ed671d9297904ac5c388fb357c021edc1bb0eb60a`. [Follow-up details on issue #172](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/172#issuecomment-8003147208)
+
+GEPA experiments are paused while the strategy search space and evaluation design are developed. M1 remains in service. Independent evaluation was exercised on synthetic data, and historical generalization remains untested.
