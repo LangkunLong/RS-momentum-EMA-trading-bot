@@ -14,11 +14,14 @@ The assessor measures all 90 policies in both cost scenarios using the pinned st
 
 An episode that settles all slots and produces no rankable proposal from its own outputs earns a fitness of zero. Interrupted inference, uncertain usage and missing or incompatible measurements yield a missing comparison and stop the matched campaign. P0 remains the zero fallback for achieved improvement in a comparable episode. A positive reference score may reflect smaller losses within the M1 drawdown limit even when eligible discovery is zero. Tied market outcomes remain tied. A high reference score on retrospective tasks cannot establish independent researcher improvement.
 
-To reproduce the calibration for a prepared input prefix, run the following and repeat for the other three half-years and roles. The manifest digest should come from the authorized prefix. Keep full receipts in the assessor directory.
+To reproduce the calibration, prepare chronological prefixes from the verified M1 bundle ending December 2022. Then run the reference command for each half-year and role. The manifest digest should come from the authorized prefix. Keep full receipts in the assessor directory.
 
 ```sh
+python -m scripts.gepa_research prepare --source "$authorized_2022_prefix" \
+  --output "$search_prefixes" --retrospective-smoke
+
 python -m scripts.researcher_comparison reference \
-  --data-root "$prefix" --output "$assessor" --manifest-sha256 "$manifest_sha256" \
+  --data-root "$search_prefixes/development-h2" --output "$assessor" --manifest-sha256 "$manifest_sha256" \
   --role development --start 2021-07-01 --end 2021-12-31
 ```
 
@@ -47,6 +50,8 @@ python -m pytest -q --no-cov -m 'not integration'
 
 The three-slot control uses the #179 chained fixture on adjacent development and selection windows. Scripted A0 and each successive rewrite use distinct policies and the same episode runner. A0 and the first rewrite both achieve zero M1 gain. Their reference fitness rises from 0.0528 to 0.4958. The second rewrite reaches 0.9607 and discovers a positive eligible gain. GEPA's parent indices are `[[null], [0], [1]]`. GEPA and M1 each consume 18 proposal and two reflection dispatches and execute 48 scenario backtests. A0 uses the same 18 proposal slots and 48 scenario backtests. All calls are scripted. The actual selection transition and restart behavior are covered by tests. This demonstrates the interface and acceptance path on known answers. Real-model research quality remains unproven.
 
+A five-slot seeded conformance episode also settled on 2021 H2 using the artifact-aware runner and historical prefix. It executed 12 scenario backtests with zero provider calls. With zero eligible M1 gain it still received a reference fitness of 0.3308. Its evidence shows that the historical packet, slot limit and reference bindings work together.
+
 ## Matched historical protocol
 
 | Role | Tasks and draw schedule |
@@ -65,6 +70,10 @@ Each optimizer starts at A0 with two revisions, one GEPA mutation per generation
 | Independent illustration, four tasks and two draws | 120 | 0 | 288 | 126,074,880 | 10,800 | $46.2520320 |
 
 The reservation assumes the provider's full 1,048,576-token input context for every call, 90 worker seconds per call and price ceilings of $0.35 per million input tokens and $9.00 per million output tokens. These are maximum reservations. The independent row is a resource illustration pending eligible data and its own approved digest.
+
+Matching pairs by task and draw ID fixes the comparison schedule. OpenRouter completions are stochastic. The journal records each request, response and meter so a settled result can be replayed exactly.
+
+The four historical references were frozen after 720 offline scenario backtests with zero provider calls. The historical search plan generated for the reviewed Cloud inputs reserves 184 dispatches and $71.1409664. Its digest is `77842459c08a0f108da2eec970901e3193ecd800d8e4e66914e3a978a09c1205`. Regenerate the plan to review any change to inputs, source, runtime, output path or budget.
 
 Each task-manifest entry supplies these fields.
 
