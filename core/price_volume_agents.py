@@ -758,6 +758,7 @@ def _dispatch_once(
     request: dict[str, Any],
     runtime: dict[str, Any],
     worker: Callable[..., dict[str, Any]],
+    comparison_limit: int | None = None,
 ) -> dict[str, Any]:
     settled, reserved, intent = _call_events(journal, call_id)
     request_bytes = canonical_json_bytes(request)
@@ -785,12 +786,16 @@ def _dispatch_once(
             raise CampaignBlocked(f"reservation {call_id} does not match its journaled request")
     approval = runtime.get("approval")
     prior_dispatches = (approval or {}).get("prior_dispatch_intents", 0)
-    if prior_dispatches + _dispatch_count(journal) >= NORMAL_DISPATCH_BUDGET:
-        raise CampaignBlocked("the fixed 27-call campaign budget is exhausted")
-    if _dispatch_count(journal) >= HARD_DISPATCH_LIMIT:
-        raise CampaignBlocked("30 durable dispatch intents reached")
+    dispatch_count = _dispatch_count(journal)
+    if comparison_limit is None:
+        if prior_dispatches + dispatch_count >= NORMAL_DISPATCH_BUDGET:
+            raise CampaignBlocked("the fixed 27-call campaign budget is exhausted")
+        if dispatch_count >= HARD_DISPATCH_LIMIT:
+            raise CampaignBlocked("30 durable dispatch intents reached")
+    elif dispatch_count >= comparison_limit:
+        raise CampaignBlocked("the reserved comparison arm dispatch limit is exhausted")
     try:
-        budget = None if approval is None else budget_reservation(approval, _dispatch_count(journal))
+        budget = None if approval is None else budget_reservation(approval, dispatch_count)
     except CampaignBlocked as exc:
         _event_once(journal, "campaign_blocked", "model-budget", {
             "status": "blocked_model_budget", "reason": str(exc), "call_id": call_id,
@@ -959,8 +964,9 @@ def _research_call(
     parent_policy: PolicySpec,
     data: dict[str, Any],
     p0_evaluation: dict[str, dict[str, Any]],
+    dispatch: Callable[..., dict[str, Any]] = _dispatch_once,
 ) -> dict[str, Any]:
-    response = _dispatch_once(
+    response = dispatch(
         journal,
         call_id=call_id,
         agent=agent,
@@ -1201,6 +1207,8 @@ def _revision_call(
     selection_verdict: dict[str, Any],
     runtime: dict[str, Any],
     worker: Callable[..., dict[str, Any]],
+    dispatch: Callable[..., dict[str, Any]] = _dispatch_once,
+    revision_task: str | None = None,
 ) -> dict[str, Any]:
     development = active_record["development"]
     development_receipts = [
@@ -1219,7 +1227,7 @@ def _revision_call(
     evidence_ids = [receipt["evidence_id"] for receipt in development_receipts + recent_summaries]
     fields = {
         "phase": "self_revision",
-        "revision_task": (
+        "revision_task": revision_task or (
             "Identify a measured weakness in hypothesis generation, experiment design, or interpretation. "
             "Cite the development receipt that exposed it. Explain the instruction or method change and "
             "its expected effect under the fixed experiment and selection rules."
@@ -1236,7 +1244,7 @@ def _revision_call(
         evidence_ids.remove(recent_summaries.pop(0)["evidence_id"])
         request = _context(fields)
     call_id = f"self_revision:g{generation}:{agent_hash(agent)}"
-    response = _dispatch_once(
+    response = dispatch(
         journal,
         call_id=call_id,
         agent=agent,
@@ -1450,8 +1458,8 @@ def _sequential_proposal(
     return receipt
 
 
-def _require_panel_input(data: dict[str, Any], *, panel_id: str) -> None:
-    end = PANEL_RANGES[panel_id][1]
+def _require_panel_input(data: dict[str, Any], *, panel_id: str, cutoff: str | None = None) -> None:
+    end = cutoff if cutoff is not None else PANEL_RANGES[panel_id][1]
     metadata = data.get("metadata", {})
     if (
         str(metadata.get("data_cutoff")) != end
