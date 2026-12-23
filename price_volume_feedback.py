@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import Sequence
 
 from core.price_volume_agents import CampaignError, canonical_json_bytes
-from core.price_volume_feedback import PAIRS, PANEL, run_feedback_study
+from core.price_volume_feedback import COMPARISONS, PAIRS, PANEL, run_feedback_study
+from core.price_volume_feedback_memory import freeze_memory_snapshot
 from core.price_volume_feedback_report import feedback_report
 from core.price_volume_model import invoke_openrouter, invoke_responses, load_model_approval
 from core.price_volume_research import prepare_research_prefix
@@ -27,6 +28,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     for command in (control, run):
         command.add_argument("--pairs", type=int, choices=range(1, PAIRS + 1), default=PAIRS,
                              help="number of paired chains to freeze in the study")
+        command.add_argument("--comparison", choices=COMPARISONS, default="diagnostics")
+        command.add_argument("--memory-snapshot", type=Path, help="pinned development memory manifest")
+    snapshot = commands.add_parser("memory-snapshot", help="freeze explicitly selected development model arms")
+    snapshot.add_argument("--source", type=Path, action="append", required=True,
+                          help="source model-arm directory, repeat in oldest-to-newest order")
+    snapshot.add_argument("--output", type=Path, required=True, help="new snapshot JSON file")
     report = commands.add_parser("report", help="read results or export blind packets without loading market data")
     display = report.add_mutually_exclusive_group()
     display.add_argument("--reviews", type=Path, help="JSON mapping review ID to the four boolean rubric judgments")
@@ -49,6 +56,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             result, packets = feedback_report(args.output, reviews=reviews)
             if args.review_packets:
                 result = packets
+        elif args.command == "memory-snapshot":
+            result = freeze_memory_snapshot(args.output, args.source)
         else:
             output = _safe_output(args.output, data_root=args.data_root)
             worker = runtime = None
@@ -56,7 +65,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 approval = load_model_approval(args.approval)
                 worker = invoke_openrouter if approval.get("provider") == "openrouter" else invoke_responses
                 runtime = {"approval": approval}
-            run_feedback_study(output, data_root=args.data_root, worker=worker, model_runtime=runtime, pairs=args.pairs)
+            run_feedback_study(
+                output, data_root=args.data_root, worker=worker, model_runtime=runtime, pairs=args.pairs,
+                comparison=args.comparison, memory_snapshot=args.memory_snapshot,
+            )
             result, _ = feedback_report(output)
         sys.stdout.buffer.write(canonical_json_bytes(result))
         return 0

@@ -16,6 +16,24 @@ python price_volume_feedback.py run --data-root "$development" --output "$feedba
 
 Each model request includes P0 and its immediate predecessor if available. The predecessor's outcome applies to the exact parent tested. Both arms use the same request structure, except the enriched arm also receives diagnostic projections and within-receipt comparisons. Optional diagnostic details are dropped in paired scenario blocks when the request fills. The packet lists omissions and the full projection remains in the journal. An invalid or duplicate response consumes its original slot. Cached and invalid work is reported separately from executed scenario evaluations.
 
+## Compare deterministic memory
+
+Freeze explicitly approved donor model-arm journals before starting an independent study. Supply source directories in oldest-to-newest order. Each must contain an `events.sqlite3` from the development-only diagnostic feedback study. Use the same snapshot on `control` and `run` when running both.
+
+```sh
+python price_volume_feedback.py memory-snapshot \
+  --source "$donor_one/pair-1/enriched" --source "$donor_two/pair-1/enriched" \
+  --output "$memory_snapshot"
+python price_volume_feedback.py run --comparison memory --memory-snapshot "$memory_snapshot" \
+  --pairs 1 --data-root "$development" --output "$memory_study" --approval "$approval"
+```
+
+`memory` pairs enriched immediate-predecessor feedback with deterministic ranked memory. `recent` pairs latest-eligible memory with ranked memory. Both comparisons share the same diagnostic packing policy and reserve up to 3 KiB for historical evidence within the existing request cap. Use `--comparison memory` without a snapshot to compare older results within each arm's own session. The default `diagnostics` comparison continues to run aggregate versus enriched feedback.
+
+A snapshot pins each donor through its last finalized proposal, with an ordered source manifest and exact prefix digests. Sources must match the study's development panel, data hashes, A0, and evaluator and diagnostic versions. Keep the input journals with the snapshot for verification and replay. You can update a source path after moving its journal. Its identity, frozen sequence, and digest must still match. The runner rebuilds a local SQLite index from those prefixes on startup and considers only earlier same-arm proposals before each request. This first version supports independent sessions over a matching development input. Distinct data windows require a reviewed evidence compatibility rule.
+
+Structured ranking prefers recorded parent lineage, matching strategy fields and prediction metrics, measured outcomes, and negative evidence, then uses the manifest order and journal sequence for recency. The prompt includes the typed prediction, measured verdict, receipt references, and scope. Full rationale text stays in its original settlement. Duplicates and invalid or incomplete work have distinct labels. Historical evidence does not add proposal parents or change the predecessor verdict requirement. The journals record eligibility, retrieval, omissions, prompt exposure, and citations separately. Replay reconstructs the same requests and reuses their settled responses. Version 1 reports remain readable. Resume a prior version's study on its pinned source revision.
+
 ## Read and score
 
 ```sh

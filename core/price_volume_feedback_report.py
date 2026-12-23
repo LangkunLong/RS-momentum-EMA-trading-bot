@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Any
 
 import core.price_volume_agents as m1
-from core.price_volume_feedback import ARMS, STUDY_KIND
+from core.price_volume_feedback import COMPARISONS, STUDY_KIND
+from core.price_volume_feedback_memory import MEMORY_ARMS, NEGATIVE_FINDINGS
 
 RUBRIC = (
     "fact_and_citation_accurate",
@@ -16,6 +17,35 @@ RUBRIC = (
     "measurement_distinguishes_alternative",
 )
 UTILITY_TARGET = 0.01
+
+
+def _memory_report(
+    journal: m1.CampaignJournal | None, intents: dict[str, Any], proposals: list[dict[str, Any]],
+) -> dict[str, Any]:
+    citations = {proposal["event_id"]: set(proposal.get("used_evidence_ids", ())) for proposal in proposals}
+    selections = []
+    for row in journal.read("memory_selected") if journal else ():
+        selection = row["payload"]
+        call_id = selection["event_id"]
+        request = intents.get(call_id, {}).get("request", {})
+        items = request.get("historical_feedback", {}).get("items", [])
+        cited = citations.get(call_id, set())
+        selections.append({
+            **selection,
+            "dispatched": call_id in intents,
+            "omitted_by_budget": len(selection["retrieved"]) - len(selection["packed"]),
+            "shown": [item["evidence_id"] for item in items],
+            "cited": [item["evidence_id"] for item in items if item["evidence_id"] in cited],
+            "prior_session_shown": [item["evidence_id"] for item in items if item["origin"] == "prior_session"],
+            "negative_cited": [
+                item["evidence_id"] for item in items
+                if item["finding"] in NEGATIVE_FINDINGS and item["evidence_id"] in cited
+            ],
+        })
+    return {
+        "selections": selections,
+        **{key: sum(len(row[key]) for row in selections) for key in ("shown", "cited", "prior_session_shown", "negative_cited")},
+    }
 
 
 def _arm_report(
@@ -80,7 +110,7 @@ def _arm_report(
 
     tokens = (usage["input_tokens"] + usage["output_tokens"]) if usage else 0
     complete = len(proposals) == slots
-    return {
+    report = {
         "scheduled_slots": slots,
         "completed_slots": len(proposals),
         "dispatches": len(intents),
@@ -111,6 +141,9 @@ def _arm_report(
         "rubric_passed_slots": positive_slots,
         "proposals": [{key: value for key, value in proposal.items() if key != "summary"} for proposal in proposals],
     }
+    if directory.name in MEMORY_ARMS:
+        report["historical_feedback"] = _memory_report(journal, intents, proposals)
+    return report
 
 
 def feedback_report(output: Path, *, reviews: dict[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -123,31 +156,34 @@ def feedback_report(output: Path, *, reviews: dict[str, Any] | None = None) -> t
         raise ValueError("reviews must be keyed by the identifiers in the review packets")
     reviews = reviews if reviews is not None else {}
     packets: dict[str, Any] = {}
+    model_arms = COMPARISONS[identity.get("comparison", "diagnostics")]
+    control, treatment = model_arms
+    delta = f"{treatment}_minus_{control}"
     slots = identity["slots_per_pair"]
     pairs = []
     for pair in range(1, identity["pairs"] + 1):
         arms = {
-            arm: _arm_report(output / f"pair-{pair}" / arm, slots, reviews, packets, is_model=arm in ARMS)
-            for arm in (*ARMS, "search")
+            arm: _arm_report(output / f"pair-{pair}" / arm, slots, reviews, packets, is_model=arm in model_arms)
+            for arm in (*model_arms, "search")
         }
-        aggregate, enriched = (arms[arm] for arm in ARMS)
-        first, second = aggregate["informative_yield"], enriched["informative_yield"]
+        baseline, challenger = (arms[arm] for arm in model_arms)
+        first, second = baseline["informative_yield"], challenger["informative_yield"]
         pairs.append({
             "pair": pair,
             "arms": arms,
-            "enriched_minus_aggregate_yield": second - first if first is not None and second is not None else None,
-            "enriched_minus_aggregate_p0_utility_per_slot": (
-                enriched["p0_utility_per_offered_slot"] - aggregate["p0_utility_per_offered_slot"]
-                if aggregate["completed_slots"] == enriched["completed_slots"] == slots else None
+            f"{delta}_yield": second - first if first is not None and second is not None else None,
+            f"{delta}_p0_utility_per_slot": (
+                challenger["p0_utility_per_offered_slot"] - baseline["p0_utility_per_offered_slot"]
+                if baseline["completed_slots"] == challenger["completed_slots"] == slots else None
             ),
         })
     if reviews.keys() - packets.keys():
         raise ValueError("reviews include identifiers outside this study's reviewable proposals")
     model_settings = journal.read("feedback_model_settings")
-    model_arms = [pair["arms"][arm] for pair in pairs for arm in ARMS]
-    complete = all(arm["completed_slots"] == slots for arm in model_arms)
+    modeled = [pair["arms"][arm] for pair in pairs for arm in model_arms]
+    complete = all(arm["completed_slots"] == slots for arm in modeled)
     model_runtime = model_settings[0]["payload"]["runtime"] if model_settings else None
-    differences = [pair["enriched_minus_aggregate_yield"] for pair in pairs]
+    differences = [pair[f"{delta}_yield"] for pair in pairs]
     mean_delta = sum(differences) / len(differences) if all(value is not None for value in differences) else None
     report = {
         "status": "complete" if complete else "incomplete" if model_settings else "control_only",
@@ -155,10 +191,10 @@ def feedback_report(output: Path, *, reviews: dict[str, Any] | None = None) -> t
         "model_runtime": model_runtime,
         "genuine_model_outputs": bool(
             model_runtime and model_runtime["worker_kind"] != "scripted_worker"
-            and any(arm["structured_responses"] for arm in model_arms)
+            and any(arm["structured_responses"] for arm in modeled)
         ),
-        "model_dispatches": sum(arm["dispatches"] for arm in model_arms),
-        "planned_model_dispatches": len(model_arms) * slots,
+        "model_dispatches": sum(arm["dispatches"] for arm in modeled),
+        "planned_model_dispatches": len(modeled) * slots,
         "shared_p0_scenario_evaluations": len(journal.read("policy_evaluated")),
         "p0_utility_target": UTILITY_TARGET,
         "episode_limitation": "All pairs repeat the same development episode. Treat paired differences as descriptive.",
