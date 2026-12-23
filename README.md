@@ -10,6 +10,16 @@ Historical data is our reproducible experimental testbed for validating the rese
 
 The trading bot is the first real-world application of a broader autonomous systems optimization initiative. We favor leveraging existing open-source tools, model-agnostic interfaces, and proven optimization techniques over duplicating existing frameworks. The [parent roadmap (#174)](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/174) is the source of truth for project objectives, milestones, and scope.
 
+## What adapts, and what remains trustworthy
+
+The system must ultimately be able to **discover and revise its own trading strategies, research methods, and risk–return decision policies** as new evidence arrives. The current price/volume grammar, P0 strategy, and M1 requirement of no worse drawdown than P0 are initial experimental controls, not permanent definitions of the best strategy.
+
+- **Adaptive:** strategy parameters and, in later stages, indicators, entry/exit mechanisms and other strategy rules; researcher instructions, evidence use and search methods; eventually, proposals for alternative objective profiles that express different risk–return trade-offs, including condition-dependent policies.
+- **Independently controlled:** causal simulation, metric definitions, data identity, experiment budgets, sealed audit evidence, and deployment safety limits. Keep objective/fitness versions explicit and frozen within each comparable campaign. The agent may propose a different objective, but must not alter the test by which its current performance or promotion is judged.
+- **Validate objective changes separately:** compare candidate objective profiles using common raw receipts when compatible, or matched new experiments; predeclare independent prospective acceptance criteria, report return/risk/cost trade-offs and uncertainty, and accept a new profile only through an independently governed decision. Do not assume minimum drawdown or maximum return is universally optimal.
+
+#179 establishes the versioned evaluation boundary using the existing M1 profile; it does not implement objective discovery or changing risk policy. Later work under #174 will scope objective adaptation separately from broader strategy representation, researcher optimization and deployment.
+
 ## Target system architecture
 
 The system has two nested research loops and a separately controlled application/acceptance path. The diagram describes the **intended architecture**, not a claim that every component is operational or validated.
@@ -23,7 +33,7 @@ flowchart TB
         R["Research agent<br/>A0 or revised instructions + notes<br/>Model via OpenRouter"]
         H["Hypothesis + controlled strategy change"]
         B["Deterministic backtest engine<br/>Returns, drawdown, trades, costs"]
-        S["Strategy evaluation · #177<br/>Score a single experiment + constraints"]
+        S["Strategy evaluation · #177 / #179<br/>Versioned objective profile; M1 initially"]
         J["Experiment journal + diagnostics · #171<br/>Receipts, predictions, outcomes, usage"]
         C["Persistent memory + context · #171<br/>Retrieve relevant evidence within budget"]
         R --> H --> B --> S
@@ -47,6 +57,15 @@ flowchart TB
     O -->|candidate instructions + notes| R
     A -->|accepted researcher version| R
 
+    subgraph OBJ["FUTURE — objective-policy research · #174"]
+        Q["Propose alternative risk–return objectives"]
+        U["Independent objective qualification<br/>Common evidence + frozen acceptance criteria"]
+        Q --> U
+    end
+    R -.->|objective hypotheses| Q
+    U -.->|approved profile for later campaign| S
+    U -.->|matched episode protocol| F
+
     subgraph APP["APPLICATION — independent adaptation · #174"]
         V["Strategy validation<br/>Independent prospective evidence, risk + costs"]
         P["Paper trading<br/>Planned; separately authorized"]
@@ -59,9 +78,9 @@ flowchart TB
 
 - **Inner loop:** the researcher experiments on the strategy. The backtester measures what happened; strategy evaluation (#177) scores the individual outcome. Diagnostics and memory (#171) inform the next hypothesis.
 - **Outer loop:** researcher evaluation (#178) measures how well an instruction/notes candidate conducts a research episode. M1's custom revision mechanism or GEPA (#172) searches for better researchers using that fitness signal. Researcher revision acceptance is separate from strategy acceptance.
-- **Application:** the independent validation gate (#174) governs strategy changes and prospective deployment. Historical data is an engineering testbed; new market observations are the eventual source of continual adaptation. Dotted arrows denote planned, separately authorized promotion/deployment, not current automated capabilities.
+- **Application:** the independent validation gate (#174) governs strategy changes and prospective deployment. Historical data is an engineering testbed; new market observations are the eventual source of continual adaptation. Dotted arrows denote planned, separately governed objective qualification, promotion or deployment, not current automated capabilities.
 
-The deterministic evaluator, underlying data, versioned objectives, independent validation and resource limits are controller-owned. Neither the researcher nor GEPA may change them during a campaign or access sealed audit evidence. Independent validation traces are not fed back into optimization. No automatic live-capital deployment is implied.
+The deterministic measurement engine, underlying data, active objective/fitness profile, independent validation and resource limits are controller-owned. Neither the researcher nor GEPA may change the active evaluation contract during a campaign or access sealed audit evidence. Alternative objective policies are research candidates, not authority to change the benchmark or deployment limits. Independent validation traces are not fed back into optimization. No automatic live-capital deployment is implied.
 
 ## Target research loop
 
@@ -69,7 +88,7 @@ The deterministic evaluator, underlying data, versioned objectives, independent 
 2. Formulate a concrete hypothesis and design a controlled experiment.
 3. Execute the experiment using an independently controlled evaluator.
 4. Analyze results, including failures, uncertainty, and actionable diagnostic feedback.
-5. Refine subsequent hypotheses and, when evidence supports it, improve the research policy.
+5. Refine subsequent hypotheses and, when evidence supports it, improve the research policy; future objective-policy research can propose different risk–return trade-offs for separately governed qualification.
 6. Independently validate candidate strategy changes against the incumbent before any promotion.
 7. Repeat as new market evidence becomes available, under explicit resource and risk constraints.
 
@@ -82,14 +101,15 @@ The deterministic evaluator, underlying data, versioned objectives, independent 
 | [#171: Diagnostics, memory and context](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/171) | Diagnostics, cross-session memory and receipt reuse merged; real-model reuse/restart feasibility shown, efficiency advantage unproven |
 | [#177: Strategy scoring and risk-aware evaluation](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/177) | **Closed — [research completed](docs/current-research/strategy-scoring-177/README.md)**; experimental receipt-only feedback contract to implement in #179 |
 | [#178: Researcher evaluation and fitness](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/178) | **Closed — [research completed](docs/current-research/researcher-evaluation.md)**; four paired A0 replications tied; episode measurement contract to implement in #179 |
-| [#179: Integrated inner-loop researcher](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/179) | **Next implementation milestone:** shared fixed-P0 / chained runner, #177 strategy feedback, #178 episode evaluation, action grounding, deterministic replay and bounded smoke plan; no new indicators |
+| [#179: Integrated inner-loop researcher](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/179) | **Next implementation milestone:** shared fixed-P0 / chained runner, #177 strategy feedback, #178 episode evaluation, action grounding, versioned evaluation-profile boundary, deterministic replay and bounded smoke plan; no new indicators or objective discovery |
 | [#172: Researcher optimization (GEPA vs M1)](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/172) | Multi-generation adapter merged; [historical comparison inconclusive and paused](docs/current-research/gepa-comparison.md#historical-results-and-pause) pending #179 validation and updated comparison approval |
-| Broader strategy grammar / combined improvements | Deferred until the inner loop works reliably and subsequent comparisons justify expansion |
+| Broader strategy grammar / combined improvements | Deferred until the inner loop works reliably and subsequent comparisons justify expansion; price/volume is only the initial testbed |
+| Adaptive objective / risk–return policy research (#174) | Future separately scoped work: propose and independently qualify versioned objective policies on common evidence; preserve external deployment limits |
 | [#174: Forward-market research and continual adaptation](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/174) | [Bounded read-only shadow observation and simulation](docs/current-research/price-volume-shadow.md) implemented using frozen A0/P0; ongoing adaptation and independent promotion unproven |
 | Independently validated paper-trading integration | Planned; separately authorized |
 | Reusable autonomous systems optimization framework | Planned after end-to-end evidence; second non-trading test environment where justified |
 
-**Next: #179 Stage 1.** Keep the existing 90-configuration grammar; change the exploration process so multiple isolated edits can accumulate. Deliver one shared, versioned runner with frozen A0, controlled multi-step exploration, receipt-grounded hypotheses, signed strategy feedback and best eligible achieved improvement within a fixed budget. Require an end-to-end known-answer synthetic demonstration, restart/replay tests and a review-ready real-model smoke plan. Keep memory treatment fixed for initial comparisons, preserve M1's original scoring and receipts, and require separate inference approval. Resume #172 only after inner-loop readiness and review of the optimizer comparison; defer new indicators and live integration.
+**Next: #179 Stage 1.** Keep the existing 90-configuration grammar; change the exploration process so multiple isolated edits can accumulate. Deliver one shared, versioned runner with frozen A0, controlled multi-step exploration, receipt-grounded hypotheses, signed strategy feedback and best eligible achieved improvement within a fixed budget. Require an end-to-end known-answer synthetic demonstration, restart/replay tests and a review-ready real-model smoke plan. Keep memory treatment fixed for initial comparisons, preserve M1's original scoring and receipts, and require separate inference approval. Keep strategy scoring and episode measurement behind explicit controller-selected, version-pinned interfaces; do not hardcode the initial M1 risk preference as the only future policy. Resume #172 only after inner-loop readiness and review of the optimizer comparison; defer new indicators, objective-policy discovery and live integration.
 
 ## Current implementation
 
