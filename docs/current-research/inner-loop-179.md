@@ -51,11 +51,11 @@ python -m ruff check .
 python -m compileall -q -x '[/\\](\.git|\.worktrees|\.artifacts|\.venv)[/\\]' .
 ```
 
-## Proposed frozen-A0 model feasibility test
+## Frozen-A0 model feasibility test
 
-Use one matched pair on 2021 H2, from July 1 through December 31, with three slots per mode, frozen A0, the same #171 diagnostics, persistent memory off and no model or provider fallback. Use an independently authorized development-only complete-bar v2 source with at least 200 prior SPY sessions, price and membership tables, price provenance and identity map. Prefer the verified #177 development prefix ending December 30, 2022, with the curation status disclosed, and derive a new H2 prefix inclusive through December 31, 2021. The required historical data is absent from the implementation workspace. [Source custody and hashes](strategy-scoring-177/historical.md#market-input-and-replay) · [Prior matched A0 evidence](researcher-exploration-results.md)
+Use one matched pair on 2021 H2, from July 1 through December 31, with three slots per mode, frozen A0, the same #171 diagnostics, persistent memory off and no model or provider fallback. Use an independently authorized development-only complete-bar v2 source with at least 200 prior SPY sessions, price and membership tables, price provenance and identity map. Prefer the verified #177 development prefix ending December 30, 2022, with the curation status disclosed, and derive a new H2 prefix inclusive through December 31, 2021. [Source custody and hashes](strategy-scoring-177/historical.md#market-input-and-replay) · [Prior matched A0 evidence](researcher-exploration-results.md)
 
-The proposed OpenRouter route is `moonshotai/kimi-k3.1-pro`, snapshot `moonshotai/kimi-k3.1-pro-20261023`, endpoint `kt/mxfp4`, with medium reasoning. The public endpoint catalog showed the named snapshot, the required structured-output controls, a 1,048,576-token context, and rates of $0.30 input and $8.00 output per million tokens at planning. The proposed ceilings are $0.35 and $9.00 per million. Each call reserves the full provider context plus 2,048 output tokens and 90 worker seconds. Six calls reserve up to 6,303,744 tokens, 540 worker seconds and **$2.3126016** with a $2.313 plan cap. The public catalog check used no inference. [OpenRouter endpoint catalog](https://openrouter.ai/api/v1/models/moonshotai/kimi-k3.1-pro/endpoints)
+The approved OpenRouter route was `moonshotai/kimi-k3.1-pro`, snapshot `moonshotai/kimi-k3.1-pro-20261023`, endpoint `kt/mxfp4`, with medium reasoning. The public endpoint catalog showed the named snapshot, the required structured-output controls, a 1,048,576-token context, and rates of $0.30 input and $8.00 output per million tokens at planning. The approved ceilings were $0.35 and $9.00 per million. Each call reserves the full provider context plus 2,048 output tokens and 90 worker seconds. Six calls reserve up to 6,303,744 tokens, 540 worker seconds and **$2.3126016** with a $2.313 plan cap. The public catalog check used no inference. [OpenRouter endpoint catalog](https://openrouter.ai/api/v1/models/moonshotai/kimi-k3.1-pro/endpoints)
 
 Set `AUTHORIZED_DEV_SOURCE` to the approved input and `EVIDENCE_ROOT` to a writable directory outside the checkout and the source. Prepare the prefix and inspect the approval plan offline.
 
@@ -99,5 +99,18 @@ python price_volume_research.py episode-smoke \
 Use the same command to resume safe, settled work. It emits the paired report and each mode's canonical journal report. The declared draw fixes arm order. Both modes have identical offered budgets and remain individually paced by the same controller and route. A transport or budget interruption is a partial matched pair with its actual meters. The historical smoke requires data custody and separate spending approval before execution.
 
 Review all six offered slots against the precommitted forecasts and the actual receipts. Feasibility requires both arms to settle under the pinned route and caps, each with a valid fresh hypothesis and at least one subsequent fresh, comparable experiment whose rationale correctly uses an earlier result. Report structural mismatches, semantic discrepancies, missing receipts and interruptions with their original traces. Record whether the multi-step worker voluntarily chose a useful measured parent, including declined opportunities and ineffective branches. No chain or positive strategy score is required. Report ties and any unexercised capability explicitly.
+
+### Completed smoke-test results
+
+Frozen A0 completed all six calls on the verified #177 source for **$0.0288419**. Both arms earned zero eligible M1 gain. Fixed-P0 led the feasibility-first shadow comparison with a best feasible worst-scenario CAGR change of −2.7364 percentage points versus −17.6603 for multi-step. There were 14 scenario backtests, including four P0 evaluations, and zero cached scenarios.
+
+| Mode | Valid proposals | Duplicates | Previously tested parent chosen | Best eligible M1 gain |
+| --- | ---: | ---: | ---: | ---: |
+| Fixed P0 | 2 | 1 | Outside the task | 0 pp |
+| Multi-step | 3 | 0 | 0 of 2 available slots | 0 pp |
+
+In each arm, A0 correctly interpreted its first measurement and proposed a fresh comparable follow-up, meeting the operational feasibility threshold. The controller rejected the fixed-P0 repeat before measurement. The receipt review found that the final multi-step rationale used a prior candidate's trade and holding statistics to motivate a P0-based exit experiment without identifying their source. The structured grounding check missed that attribution issue. Useful autonomous chaining remains unexercised.
+
+The approved plan SHA-256 is `60428edcbe50c062d02029905f1acad06867f0b33802fc627f95a8a541db8898`. The journal-derived paired report SHA-256 is `be4ea77bd8a118abca4225a31d410d34c53f4e599f1312e0a6afaa9e2c5f6209`. [Issue #179 smoke-test update](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/179#issuecomment-8010524055)
 
 Before reopening #172, review the real-model feasibility result, approve the common versioned evaluator and matched optimizer budgets, freeze the memory treatment, and agree on an independent evaluation with frozen A0/M1/GEPA researcher artifacts. [GEPA readiness dependencies](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/172)
