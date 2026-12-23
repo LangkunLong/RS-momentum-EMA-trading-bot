@@ -102,7 +102,7 @@ The deterministic measurement engine, underlying data, active objective/fitness 
 | [#177: Strategy scoring and risk-aware evaluation](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/177) | **Closed — [research completed](docs/current-research/strategy-scoring-177/README.md)**; receipt-only feedback integrated in #179 |
 | [#178: Researcher evaluation and fitness](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/178) | **Closed — [research completed](docs/current-research/researcher-evaluation.md)**; four paired A0 replications tied. Episode measurement integrated in #179 |
 | [#179: Integrated inner-loop researcher](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/179) | **Closed — Stage 1 complete.** Shared fixed-P0 and multi-step runner, versioned evaluation, deterministic replay and a completed A0 smoke test. Autonomous chaining remains unexercised |
-| [#172: Researcher optimization (GEPA vs M1)](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/172) | Multi-generation adapter merged; [historical comparison inconclusive and paused](docs/current-research/gepa-comparison.md#historical-results-and-pause); #179 operational gate passed. Next: offline shared-runner integration and fitness qualification; paid comparison requires approved protocol and budget |
+| [#172: Researcher optimization (GEPA vs M1)](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/172) | [Shared multi-step runner, reference fitness and offline campaign](docs/current-research/recursive-researchers-172.md). Paid comparison awaits an approved plan. Independent efficacy remains open. |
 | Broader strategy grammar / combined improvements | Deferred until the inner loop works reliably and subsequent comparisons justify expansion; price/volume is only the initial testbed |
 | Adaptive objective / risk–return policy research (#174) | Future separately scoped work: propose and independently qualify versioned objective policies on common evidence; preserve external deployment limits |
 | [#174: Forward-market research and continual adaptation](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/174) | [Bounded read-only shadow observation and simulation](docs/current-research/price-volume-shadow.md) implemented using frozen A0/P0; ongoing adaptation and independent promotion unproven |
@@ -118,6 +118,8 @@ The forward workflow freezes the cohort, market feed, and prospective window. It
 The [M1 closeout](docs/current-research/m1-closeout.md) records what the historical campaign established and its limits. Its frozen campaign source is [`70d4b1d8d362ecc8c1178373b34faf3795407492`](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/tree/70d4b1d8d362ecc8c1178373b34faf3795407492); the retrospective complete-bar ticker selection limits conclusions about performance or researcher improvement. See the [operating guide](docs/current-research/m1-operation.md) for the chronology, contracts, approvals, and evidence requirements. The [design](docs/current-research/price-volume-m1-spec.md) and [implementation plan](docs/current-research/price-volume-m1-implementation-plan.md) are historical documents and may describe superseded arrangements.
 
 The #179 Stage 1 runner supports fixed-P0 and multi-step price/volume experiments on a frozen development panel. Both modes use the same raw receipt evaluator, diagnostics, versioned scoring profiles and bounded journal. The synthetic comparison demonstrated a two-change improvement. The real-model arms tied on eligible M1 gain and A0 stayed on P0. [Episode guide and smoke results](docs/current-research/inner-loop-179.md)
+
+The #172 comparison runs frozen A0 and revised researcher artifacts through that same episode runner. M1 and GEPA use a frozen, task-matched conventional search distribution to rank candidate researchers. Independent evaluation uses the achieved-discovery endpoint and separately authorized data after the researchers are frozen. [Recursive comparison protocol](docs/current-research/recursive-researchers-172.md)
 
 ## Setup and offline checks
 
@@ -162,7 +164,8 @@ Use `prepare` to create a separate pre-audit prefix; see the [operating guide](d
 - `core/price_volume_episodes.py` and `core/price_volume_evaluation.py`: bounded episodes and versioned receipt scoring.
 - `core/price_volume_research.py` and `core/backtest_fills.py`: data verification, causal evaluator and fill costs; the existing strategy utility and researcher score are in `core/price_volume_research.py` (#177 / #178).
 - `core/price_volume_feedback.py`, `core/price_volume_feedback_memory.py`, and `core/price_volume_feedback_report.py`: receipt-linked feedback studies and persistent memory (#171).
-- `core/price_volume_gepa.py` and `scripts/gepa_research.py`: optional multi-generation GEPA comparison (#172).
+- `core/price_volume_gepa.py`: native GEPA adapter and original two-proposal comparison (#172).
+- `core/price_volume_fitness.py`, `core/price_volume_optimization.py`, and `scripts/researcher_comparison.py`: task-matched reference fitness and the shared-runner M1/GEPA comparison (#172).
 - `core/price_volume_model.py`: bounded OpenRouter and OpenAI transports.
 - `price_volume_shadow.py`: prepare the evidence, preregister one proposal, collect observations, simulate, and inspect results.
 - `scripts/`: complete-bar derivation and offline scripted demonstration.

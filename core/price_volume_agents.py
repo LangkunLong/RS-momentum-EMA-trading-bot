@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import time
 from contextlib import contextmanager
+from copy import deepcopy
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -143,6 +144,11 @@ EPISODE_PROPOSAL_SCHEMA: dict[str, Any] = {
         },
     },
 }
+
+EPISODE_ATTRIBUTION_SCHEMA = deepcopy(EPISODE_PROPOSAL_SCHEMA)
+_attribution = EPISODE_ATTRIBUTION_SCHEMA["properties"]["grounding"]
+_attribution["required"].append("prior_metric_source_evidence_id")
+_attribution["properties"]["prior_metric_source_evidence_id"] = {"type": ["string", "null"]}
 
 REVISION_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -361,6 +367,8 @@ def validate_agent_revision(
 def _worker_schema_for_request(request: dict[str, Any]) -> dict[str, Any]:
     if request.get("phase") == "self_revision":
         return REVISION_SCHEMA
+    if request.get("experiment_contract") == "grounded-price-volume/v2":
+        return EPISODE_ATTRIBUTION_SCHEMA
     if request.get("experiment_contract") == "grounded-price-volume/v1":
         return EPISODE_PROPOSAL_SCHEMA
     return PROPOSAL_SCHEMA
@@ -1257,13 +1265,11 @@ def _revision_call(
     worker: Callable[..., dict[str, Any]],
     dispatch: Callable[..., dict[str, Any]] = _dispatch_once,
     revision_task: str | None = None,
+    fit_development: bool = False,
 ) -> dict[str, Any]:
     development = active_record["development"]
-    development_receipts = [
-        summary
-        for panel_record in development
-        for summary in panel_record["proposal_summaries"]
-    ]
+    by_panel = [list(record["proposal_summaries"]) for record in development]
+    development_receipts = [summary for summaries in by_panel for summary in summaries]
     recent = [
         receipt for event in journal.read("proposal_evaluated")
         for receipt in [event["payload"]["receipt"]]
@@ -1291,6 +1297,18 @@ def _revision_call(
     while recent_summaries and len(canonical_json_bytes({"agent": agent, "request": request})) > MAX_REQUEST_BYTES:
         evidence_ids.remove(recent_summaries.pop(0)["evidence_id"])
         request = _context(fields)
+    if fit_development:
+        omitted = 0
+        while len(canonical_json_bytes({"agent": agent, "request": request})) > MAX_REQUEST_BYTES:
+            longest = max(by_panel, key=len)
+            if len(longest) <= 1:
+                raise CampaignBlocked("required development evidence exceeds the revision request budget")
+            removed = longest.pop(0)
+            development_receipts.remove(removed)
+            evidence_ids.remove(removed["evidence_id"])
+            omitted += 1
+            fields["omitted_development_receipts"] = omitted
+            request = _context(fields)
     call_id = f"self_revision:g{generation}:{agent_hash(agent)}"
     response = dispatch(
         journal,

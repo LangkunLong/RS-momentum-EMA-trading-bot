@@ -1,5 +1,7 @@
 # Multi-generation GEPA researcher comparison
 
+For the shared #179 episode runner and the current comparison protocol, see [Recursive researcher comparison](recursive-researchers-172.md). This guide records the earlier two-proposal campaign.
+
 Issue #172 compares how A0, M1, and GEPA improve the instructions and notes used to generate trading hypotheses. Each researcher runs the same two-step episode. It proposes one legal strategy change from P0, receives the backtest result and receipt-linked diagnostics, then proposes a follow-up that acknowledges the first result. The existing M1 evaluator scores both proposals under base and stress costs. The original 27-dispatch M1 campaign uses its existing defaults. The comparison has its own explicitly reserved dispatch limits.
 
 ## What GEPA controls

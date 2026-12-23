@@ -9,6 +9,7 @@ import sys
 import tempfile
 from copy import deepcopy
 from dataclasses import asdict, dataclass
+from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,7 @@ MODES = ("fixed-p0", "multi-step")
 MAX_SLOTS = sum(len(values) - 1 for values in m1.STRATEGY_GRAMMAR.values())
 EPISODE_VERSION = "price-volume-episode/v1"
 EXPERIMENT_CONTRACT = "grounded-price-volume/v1"
+ATTRIBUTION_CONTRACT = "grounded-price-volume/v2"
 BASELINE = "p0"
 P0 = PolicySpec()
 P0_HASH = m1.policy_hash(P0)
@@ -46,38 +48,87 @@ class EpisodeSpec:
     mode: str
     slots: int = 3
     draw_id: str = "1"
+    role: str = "development"
 
     def __post_init__(self) -> None:
         development_start, development_end = m1.PANEL_RANGES["development"]
         if not all(isinstance(day, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) for day in (self.start, self.end)):
             raise ValueError("episode boundaries must be ISO dates")
-        if not development_start <= self.start < self.end <= development_end:
-            raise ValueError("episode requires a panel inside the M1 development window")
+        date.fromisoformat(self.start)
+        date.fromisoformat(self.end)
+        if self.role in ("development", "selection"):
+            if not development_start <= self.start < self.end <= development_end:
+                raise ValueError("optimizer search requires a panel inside the M1 development window")
+        elif self.role != "independent" or not m1.PANEL_RANGES["audit"][1] < self.start < self.end:
+            raise ValueError("independent episodes must follow the sealed M1 audit window")
         if self.mode not in MODES or type(self.slots) is not int or not 1 <= self.slots <= MAX_SLOTS:
             raise ValueError(f"choose an episode mode and between 1 and {MAX_SLOTS} slots")
         if not isinstance(self.draw_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", self.draw_id):
             raise ValueError("draw ID must contain 1–64 letters, digits, dots, underscores or hyphens")
 
 
+@dataclass(frozen=True)
+class ResearcherArtifact:
+    """Canonical, immutable researcher text and lineage using the existing M1 identity."""
+
+    contents: bytes
+
+    @classmethod
+    def from_agent(cls, agent):
+        return cls(m1.canonical_json_bytes(agent))
+
+    def __post_init__(self):
+        if type(self.contents) is not bytes:
+            raise ValueError("researcher artifact requires canonical JSON bytes")
+        agent = self.agent
+        if not isinstance(agent, dict) or set(agent) != set(m1.BASELINE_AGENT):
+            raise ValueError("researcher artifact requires the M1 instruction, notes and lineage fields")
+        if not isinstance(agent["instruction"], str) or not agent["instruction"].strip() or not isinstance(agent["research_notes"], str):
+            raise ValueError("researcher artifact requires nonempty instructions and text notes")
+        if len((agent["instruction"] + agent["research_notes"]).encode()) > m1.AGENT_CONTENT_BYTES:
+            raise ValueError("researcher artifact exceeds the M1 text allowance")
+        parent = agent["parent_agent_hash"]
+        evidence = agent["evidence_ids"]
+        if (
+            (parent is not None and (not isinstance(parent, str) or not re.fullmatch(r"[0-9a-f]{64}", parent)))
+            or not isinstance(evidence, list) or any(not isinstance(key, str) or not key for key in evidence)
+            or len(set(evidence)) != len(evidence) or not isinstance(agent["rationale"], str)
+            or self.contents != m1.canonical_json_bytes(agent)
+        ):
+            raise ValueError("invalid researcher artifact provenance")
+
+    @property
+    def agent(self):
+        return json.loads(self.contents)
+
+    @property
+    def sha256(self):
+        return m1.agent_hash(self.agent)
+
+
 def _measurements(data_root: Path, spec: EpisodeSpec) -> tuple[dict[str, Any], dict[str, Any]]:
     manifest = json.loads((data_root / "bundle_manifest.json").read_text(encoding="utf-8"))
     if not isinstance(manifest, dict) or manifest.get("data_cutoff") != spec.end:
-        raise m1.CampaignBlocked("episode requires a prepared development prefix ending on the panel end date")
+        raise m1.CampaignBlocked("episode requires a prepared prefix ending on the panel end date")
     data = load_existing_data(data_root)
-    m1._require_panel_input(data, panel_id="episode development", cutoff=spec.end)
+    m1._require_panel_input(data, panel_id=spec.role, cutoff=spec.end)
     if data["metadata"].get("bundle_kind") != "price_volume_chronological_prefix_v1":
         raise m1.CampaignBlocked("episode requires a prepared chronological research prefix")
     sessions = data["sessions"]
+    if spec.role == "independent" and retrospective_universe(data):
+        raise m1.CampaignBlocked("independent evaluation requires point-in-time roster coverage")
+    if spec.role == "independent" and (data["bars"]["date"] <= m1.PANEL_RANGES["audit"][1]).any():
+        raise m1.CampaignBlocked("independent price data and warmup must postdate the sealed M1 audit window")
     if spec.start not in sessions or sessions.index(spec.start) < 200:
         raise m1.CampaignBlocked("episode requires the first panel session and 200 prior warmup sessions")
     source_names = ("core/price_volume_research.py", "core/backtest_fills.py")
     scope = {
         "panel": {
-            "id": f"development:{spec.start}:{spec.end}", "start": spec.start, "end": spec.end,
+            "id": f"{spec.role}:{spec.start}:{spec.end}", "start": spec.start, "end": spec.end,
             "sessions_sha256": m1.content_hash(list(sessions[sessions.index(spec.start):])),
             "session_count": len(sessions) - sessions.index(spec.start),
             "warmup": "M1 causal pre-start history; initial capital and positions reset at the panel",
-            "evidence_scope": "development",
+            "evidence_scope": spec.role,
         },
         "data": {
             "input_hashes": data["input_hashes"], "prefix_sha256": research_prefix_digest(data, spec.end),
@@ -107,7 +158,24 @@ def _measure(journal, policy, evidence_id, data, scope):
         journal, data=data, policy=policy, start=panel["start"], end=panel["end"], receipt_prefix=evidence_id,
         receipt_scope_sha256=m1.content_hash(scope),
     )
-    bindings, diagnostics = {}, {}
+    bindings = _measurement_bindings(journal, evidence_id, receipts)
+    diagnostic_events = journal.find("diagnostic_packet", "event_id", evidence_id)
+    if diagnostic_events:
+        diagnostics = diagnostic_events[0]["payload"]["scenarios"]
+    else:
+        diagnostics = {}
+        for scenario, raw in receipts.items():
+            try:
+                diagnostics[scenario] = project_receipt(raw, receipt_id=f"{evidence_id}:{scenario}", data=data)
+            except (KeyError, ValueError, TypeError, ArithmeticError):
+                # Supplemental paths can be unavailable without changing the receipt scorer's comparison.
+                continue
+        m1._event_once(journal, "diagnostic_packet", evidence_id, {"scenarios": diagnostics})
+    return {"policy": policy, "receipts": receipts, "bindings": bindings, "diagnostics": diagnostics}
+
+
+def _measurement_bindings(journal, evidence_id, receipts):
+    bindings = {}
     for scenario, raw in receipts.items():
         event_id = f"{evidence_id}:{scenario}"
         records = journal.find("policy_evaluated", "event_id", event_id)
@@ -119,18 +187,7 @@ def _measure(journal, policy, evidence_id, data, scope):
             "receipt_id": event_id, "source_event_id": source["event_id"], "scope_sha256": source["scope_sha256"],
             "result_sha256": source["result_sha256"], "policy_hash": source["policy_hash"], "result": raw,
         }
-    diagnostic_events = journal.find("diagnostic_packet", "event_id", evidence_id)
-    if diagnostic_events:
-        diagnostics = diagnostic_events[0]["payload"]["scenarios"]
-    else:
-        for scenario, raw in receipts.items():
-            try:
-                diagnostics[scenario] = project_receipt(raw, receipt_id=f"{evidence_id}:{scenario}", data=data)
-            except (KeyError, ValueError, TypeError, ArithmeticError):
-                # Supplemental paths can be unavailable without changing the receipt scorer's comparison.
-                continue
-        m1._event_once(journal, "diagnostic_packet", evidence_id, {"scenarios": diagnostics})
-    return {"policy": policy, "receipts": receipts, "bindings": bindings, "diagnostics": diagnostics}
+    return bindings
 
 
 def _feedback(record):
@@ -185,7 +242,7 @@ def _request(identity, slot, data, baseline, records, evaluations):
     if previous and previous["experiment_id"] not in evidence:
         evidence.append(previous["experiment_id"])
     fields = {
-        "phase": "sequential_research", "experiment_contract": EXPERIMENT_CONTRACT,
+        "phase": "sequential_research", "experiment_contract": identity.get("experiment_contract", EXPERIMENT_CONTRACT),
         "episode_sha256": identity["episode_sha256"], "proposal_index": slot, "slots": spec["slots"],
         "panel_id": panel["id"], "panel_start": panel["start"], "panel_end": panel["end"],
         "evaluation_profile_sha256": identity["strategy_profile"]["profile_sha256"],
@@ -207,6 +264,14 @@ def _request(identity, slot, data, baseline, records, evaluations):
         "tested_policy_hashes": list(evaluations), "evidence_ids": evidence,
         "sequential_feedback": _feedback(previous) if previous else None,
     }
+    if fields["experiment_contract"] == ATTRIBUTION_CONTRACT:
+        fields["hypothesis_contract"]["metric_attribution"] = (
+            "When sequential_feedback has a valid measurement, set prior_metric_source_evidence_id to the "
+            "experiment ID whose outcomes you are interpreting. Its metrics belong to that experiment, even "
+            "when you choose a different parent now. Name the evidence ID beside any quoted prior metric. "
+            "Use null when there is no valid prior measurement."
+        )
+    byte_limit = identity.get("request_byte_limit", m1.MAX_REQUEST_BYTES)
     diagnostic_previous = None
     if previous and previous["status"] == "valid" and all(
         set(evaluations[previous[key]]["diagnostics"]) == SCENARIOS.keys()
@@ -218,30 +283,33 @@ def _request(identity, slot, data, baseline, records, evaluations):
         }
     request = (
         _add_diagnostics(
-            fields, baseline, diagnostic_previous, evaluations, m1.MAX_REQUEST_BYTES,
+            fields, baseline, diagnostic_previous, evaluations, byte_limit,
             reserve_memory=False, baseline_id=BASELINE, fit_comparisons=True,
         )
         if baseline["diagnostics"].keys() == SCENARIOS.keys() else m1._context(fields)
     )
-    if _request_size(request) > m1.MAX_REQUEST_BYTES and "diagnostics" in fields:
+    if _request_size(request) > byte_limit and "diagnostics" in fields:
         diagnostics = fields.pop("diagnostics")
         fields["diagnostics"] = {
             "version": diagnostics["version"], "omitted_details": ["diagnostic_packet_over_request_budget"],
         }
         request = m1._context(fields)
-    if _request_size(request) > m1.MAX_REQUEST_BYTES:
+    if _request_size(request) > byte_limit:
         raise m1.CampaignBlocked("required episode request exceeds the 16 KiB envelope")
     return request, available
 
 
-def _grounding(raw, parent_hash, change, previous):
+def _grounding(raw, parent_hash, change, previous, *, attribution=False):
     flags = []
     declared = raw.get("grounding")
     prior_change = previous["actual_change"] if previous else None
     prior_field = prior_change["field"] if prior_change else None
-    if not isinstance(declared, dict) or set(declared) != {
+    required = {
         "predicted_parent_policy_hash", "predicted_changes", "prior_tested_field",
-    }:
+    }
+    if attribution:
+        required.add("prior_metric_source_evidence_id")
+    if not isinstance(declared, dict) or set(declared) != required:
         flags.append("missing_or_invalid_grounding")
     else:
         if declared["predicted_parent_policy_hash"] != parent_hash:
@@ -254,6 +322,12 @@ def _grounding(raw, parent_hash, change, previous):
             flags.append("prediction_action_mismatch")
         if declared["prior_tested_field"] != prior_field:
             flags.append("prior_action_interpretation_mismatch")
+        if attribution:
+            source = previous["experiment_id"] if previous and previous["status"] == "valid" else None
+            if declared["prior_metric_source_evidence_id"] != source or (
+                source is not None and source not in raw["evidence_ids"]
+            ):
+                flags.append("prior_metric_source_mismatch")
     # An explicit setting for another action can be a legitimate comparison in prose.
     # Flag it for review without using this lexical check as a semantic verdict.
     mentioned = {(field, float(value)) for field, value in ACTION_REFERENCE.findall(raw["prediction"]["rationale"])}
@@ -288,7 +362,9 @@ def _resolve_intent(request, result, available, evaluations, previous):
     change = {"field": field, "from": m1.policy_primitive(parent)[field], "to": record["candidate_policy"][field]}
     record.update(
         proposed_change=change, prediction=proposal["prediction"], used_evidence_ids=proposal["evidence_ids"],
-        declared_grounding=response.get("grounding"), grounding=_grounding(response, parent_hash, change, previous),
+        declared_grounding=response.get("grounding"), grounding=_grounding(
+            response, parent_hash, change, previous, attribution=request["experiment_contract"] == ATTRIBUTION_CONTRACT,
+        ),
     )
     if candidate_hash in evaluations:
         return {**record, "status": "duplicate", "reason": "already_measured_policy"}
@@ -358,6 +434,8 @@ def run_episode(
     output: Path, *, data_root: Path, spec: EpisodeSpec, worker, researcher_id: str,
     approval: dict[str, Any] | None = None, strategy_profile: EvaluationProfile = M1_PAIRED,
     researcher_profile: EvaluationProfile = EPISODE_DISCOVERY, approved_plan: dict[str, Any] | None = None,
+    researcher: ResearcherArtifact | None = None, researcher_byte_budget: int | None = None,
+    comparison_task: str | None = None, comparison_arm: str | None = None,
 ) -> dict[str, Any]:
     """Run or resume a logical episode. Uncertain calls stay journaled and halt progress."""
     output, data_root = output.resolve(), data_root.resolve()
@@ -365,18 +443,39 @@ def run_episode(
         raise m1.CampaignBlocked("episode output must be separate from the repository root and input data")
     data, scope = _measurements(data_root, spec)
     source_hashes = _source_hashes()
+    agent = m1.BASELINE_AGENT if researcher is None else researcher.agent
+    artifact_sha256 = m1.agent_hash(agent)
+    artifact_size = len(m1.canonical_json_bytes(agent))
+    byte_budget = artifact_size if researcher_byte_budget is None else researcher_byte_budget
+    if artifact_size > byte_budget:
+        raise m1.CampaignBlocked("researcher artifact exceeds its registered request allowance")
     if worker is invoke_openrouter:
         if scope["data"]["synthetic"] or not approval or not approval.get("model_snapshot") or not approved_plan:
-            raise m1.CampaignBlocked("OpenRouter requires an approved paired plan and a dated model on development data")
-        if (
+            raise m1.CampaignBlocked("OpenRouter requires an approved plan and a dated model on historical data")
+        if comparison_task is not None:
+            task = approved_plan["tasks"].get(comparison_task)
+            if (
+                task is None or task["measurement_scope"] != scope or task["data_root"] != str(data_root)
+                or approved_plan["episode_source_hashes"] != source_hashes or approved_plan["slots"] != spec.slots
+                or spec.draw_id not in task["draws"] or spec.mode != "multi-step"
+                or approved_plan["proposal_approval"] != approval or approved_plan["strategy_profile"] != strategy_profile.pin()
+                or approved_plan["researcher_profile"] != researcher_profile.pin()
+                or comparison_arm not in ("a0", "m1", "gepa") or researcher is None
+                or byte_budget != approved_plan["researcher_byte_budget"]
+                or output != Path(approved_plan["output"]) / comparison_arm / artifact_sha256 / comparison_task / spec.draw_id
+            ):
+                raise m1.CampaignBlocked("episode no longer matches its approved optimizer task")
+            budget_reservation(approval, spec.slots - 1)
+        elif (
             approved_plan["measurement_scope"] != scope or approved_plan["source_hashes"] != source_hashes
             or approved_plan["slots_per_mode"] != spec.slots or approved_plan["draw_id"] != spec.draw_id
             or approved_plan["model_approval"] != approval or approved_plan["strategy_profile"] != strategy_profile.pin()
             or approved_plan["researcher_profile"] != researcher_profile.pin()
-            or output != Path(approved_plan["output"]) / spec.mode
+            or output != Path(approved_plan["output"]) / spec.mode or researcher is not None
         ):
             raise m1.CampaignBlocked("episode no longer matches its approved paired plan")
-        budget_reservation(approval, 2 * spec.slots - 1)
+        else:
+            budget_reservation(approval, 2 * spec.slots - 1)
     elif approval is not None:
         raise m1.CampaignBlocked("the approved OpenRouter budget must use the pinned transport")
     runtime = m1._campaign_runtime(ROOT, worker, {"approval": approval})
@@ -392,6 +491,13 @@ def run_episode(
         "memory": "off", "diagnostic_version": DIAGNOSTIC_VERSION, "grammar": m1.STRATEGY_GRAMMAR,
         "runtime": m1._runtime_identity(runtime), "researcher_id": researcher_id,
     }
+    if researcher is not None:
+        identity.update(
+            researcher_artifact=agent, researcher_artifact_sha256=artifact_sha256,
+            experiment_contract=ATTRIBUTION_CONTRACT, request_byte_limit=(
+                m1.MAX_REQUEST_BYTES - byte_budget + len(m1.canonical_json_bytes(m1.BASELINE_AGENT))
+            ), comparison_task=comparison_task, comparison_arm=comparison_arm,
+        )
     identity["episode_sha256"] = m1.content_hash(identity)
     with m1.campaign_lock(output):
         if (output / "events.sqlite3").is_file():
@@ -416,7 +522,7 @@ def run_episode(
                 experiment_id = f"experiment:{slot}"
                 request, available = _request(identity, slot, data, baseline, records, evaluations)
                 result = m1._dispatch_once(
-                    journal, call_id=experiment_id, agent=m1.BASELINE_AGENT, request=request,
+                    journal, call_id=experiment_id, agent=agent, request=request,
                     worker=dispatch_worker, runtime=runtime, comparison_limit=spec.slots,
                 )
                 previous = records[-1] if records else None
@@ -521,6 +627,7 @@ def compare_episode_reports(left: dict[str, Any], right: dict[str, Any]) -> dict
     if (
         any(a[key] != b[key] for key in keys) or a["spec"]["slots"] != b["spec"]["slots"]
         or left["report_version"] != right["report_version"]
+        or any(a.get(key) != b.get(key) for key in ("experiment_contract", "request_byte_limit"))
     ):
         raise ValueError("episode comparison requires matching evaluation profiles, task, context and slot budget")
     results = [report["researcher_evaluation"] for report in (left, right)]
@@ -541,7 +648,7 @@ def worker_response(request, parent_hash, changes, rationale, *, direction="incr
     """Build a deterministic worker envelope for fixture and seeded controls."""
     previous = request["sequential_feedback"]
     previous_change = previous["actual_change"] if previous else None
-    return {
+    response = {
         "status": "complete", "usage": {"input_tokens": 1, "output_tokens": 1, "cached_input_tokens": 0},
         "provider_cost_usd": "0", "elapsed_seconds": 0,
         "response": {
@@ -557,6 +664,11 @@ def worker_response(request, parent_hash, changes, rationale, *, direction="incr
             },
         },
     }
+    if request["experiment_contract"] == ATTRIBUTION_CONTRACT:
+        response["response"]["grounding"]["prior_metric_source_evidence_id"] = (
+            previous["evidence_id"] if previous and previous["status"] == "valid" else None
+        )
+    return response
 
 
 def seeded_worker(seed: int):

@@ -378,11 +378,12 @@ def _selection_record(records: list[dict]) -> dict:
     }
 
 
-def _track_revision(journal, revision, agents, *, attempt, generation):
+def _track_revision(journal, revision, agents, *, attempt, generation, record_event=None):
     child = revision["candidate_agent"]
     text_hash = m1.content_hash(_components(child)) if child is not None else None
     repeated = agents.get(text_hash)
-    journal.append("researcher_mutation", {
+    write = journal.append if record_event is None else record_event
+    write("researcher_mutation", {
         "attempt": attempt, "generation": generation, "call_id": revision["call_id"],
         "parent_agent_hash": revision["parent_agent_hash"], "candidate_agent_hash": revision["candidate_agent_hash"],
         "candidate_text_hash": text_hash, "reason": revision["reason"],
@@ -394,27 +395,30 @@ def _track_revision(journal, revision, agents, *, attempt, generation):
     return child
 
 
-def _m1_search(episodes, budget):
+def _m1_search(episodes, budget, *, train=TRAIN, selection_tasks=SELECTION, record_event=None):
+    write = episodes.journal.append if record_event is None else record_event
     parent = m1.BASELINE_AGENT
     agents = {m1.content_hash(_components(parent)): parent}
-    development = episodes.evaluate(parent, TRAIN)
-    incumbent = _selection_record(episodes.evaluate(parent, SELECTION))
+    development = episodes.evaluate(parent, train)
+    incumbent = _selection_record(episodes.evaluate(parent, selection_tasks))
     baseline = incumbent
     history = []
     for attempt in range(1, budget.challengers + 1):
         revision = episodes.revise(parent, development, attempt=attempt)
-        child = _track_revision(episodes.journal, revision, agents, attempt=attempt, generation=attempt)
+        child = _track_revision(
+            episodes.journal, revision, agents, attempt=attempt, generation=attempt, record_event=record_event,
+        )
         decision = {"decision": "retain", "reason": "invalid_or_repeat_revision"}
         if child is not None:
-            child_development = episodes.evaluate(child, TRAIN)
-            selection = _selection_record(episodes.evaluate(child, SELECTION))
+            child_development = episodes.evaluate(child, train)
+            selection = _selection_record(episodes.evaluate(child, selection_tasks))
             decision = m1.decide_acceptance(incumbent, selection)
             if decision["decision"] == "accepted":
                 parent, development, incumbent = child, child_development, selection
         history.append(decision | {"attempt": attempt, "active_agent_sha256": m1.agent_hash(parent),
                                    "active_selection_score": incumbent["research_score"]["research_score"]}
                        | episodes.progress())
-        episodes.journal.append("m1_selection", history[-1])
+        write("m1_selection", history[-1])
     freeze = {"decision": "retain", "reason": "no_challenger_selected"}
     if parent != m1.BASELINE_AGENT:
         freeze = m1.decide_acceptance(baseline, incumbent)
@@ -428,10 +432,16 @@ class GepaResearchAdapter:
 
     propose_new_texts = None
 
-    def __init__(self, episodes: ResearchEpisodes, budget: SearchBudget = SearchBudget(), reflection: str = "reflective"):
+    def __init__(
+        self, episodes: ResearchEpisodes, budget: SearchBudget = SearchBudget(), reflection: str = "reflective",
+        *, train=TRAIN, selection=SELECTION, record_event=None,
+    ):
         self.episodes = episodes
         self.budget = budget
         self.reflection = reflection
+        self.train = train
+        self.selection = selection
+        self.record_event = record_event
         self.seed_candidate = _components(m1.BASELINE_AGENT)
         self.agents = {m1.content_hash(self.seed_candidate): m1.BASELINE_AGENT}
         self.attempts = 0
@@ -443,8 +453,8 @@ class GepaResearchAdapter:
 
         if self.failure is not None:
             raise self.failure
-        if any(name not in {task.name for task in SEARCH_EPISODES} for name in batch) or (
-            capture_traces and any(name not in {task.name for task in TRAIN} for name in batch)
+        if any(name not in {task.name for task in self.train + self.selection} for name in batch) or (
+            capture_traces and any(name not in {task.name for task in self.train} for name in batch)
         ):
             raise m1.CampaignBlocked("GEPA can capture traces only for registered development episodes")
         agent = self.agents.get(m1.content_hash(candidate))
@@ -452,13 +462,15 @@ class GepaResearchAdapter:
             raise m1.CampaignBlocked("GEPA candidate must come from A0 or a validated researcher revision")
         records = [self.episodes.run(name, agent) for name in batch]
         # Invalid runs must sort below valid zeros while their unchanged M1 scores remain in the journal.
-        scores = [r["research_score"]["research_score"] if r["all_valid"] and r["all_comparable"] else -1.0
-                  for r in records]
+        scores = [self.score(record) for record in records]
         return EvaluationBatch([r["event_id"] for r in records], scores, records if capture_traces else None)
+
+    def score(self, record):
+        return record["research_score"]["research_score"] if record["all_valid"] and record["all_comparable"] else -1.0
 
     def batch_evaluate(self, items):
         # GEPA's default batch method also requests traces on post-mutation validation.
-        train = {task.name for task in TRAIN}
+        train = {task.name for task in self.train}
         return [self.evaluate(batch, candidate, capture_traces=set(batch) <= train) for candidate, batch in items]
 
     def make_reflective_dataset(self, candidate, eval_batch, components_to_update):
@@ -476,8 +488,10 @@ class GepaResearchAdapter:
                 agent, list(reflective_dataset["instruction"]), attempt=self.attempts,
                 reflective=self.reflection == "reflective",
             )
-            child = _track_revision(self.episodes.journal, revision, self.agents, attempt=self.attempts,
-                                    generation=len(self.generations) + 1)
+            child = _track_revision(
+                self.episodes.journal, revision, self.agents, attempt=self.attempts,
+                generation=len(self.generations) + 1, record_event=self.record_event,
+            )
             return ReflectionProposal({} if child is None else _components(child)), self
         except Exception as exc:
             # GEPA can retry reflection exceptions. Latch failures before any further reflection or evaluation.
@@ -495,18 +509,19 @@ class GepaResearchAdapter:
         if self.failure is None:
             result.update(self.episodes.progress())
         self.generations.append(result)
-        self.episodes.journal.append("gepa_generation", result)
+        write = self.episodes.journal.append if self.record_event is None else self.record_event
+        write("gepa_generation", result)
 
     def optimize(self, seed):
         from gepa import optimize
         from gepa.strategies.proposal_sampling import IndependentSampling
 
         result = optimize(
-            seed_candidate=self.seed_candidate, adapter=self, trainset=[task.name for task in TRAIN],
-            valset=[task.name for task in SELECTION], reflection_strategy=self,
-            module_selector="all", reflection_minibatch_size=len(TRAIN),
+            seed_candidate=self.seed_candidate, adapter=self, trainset=[task.name for task in self.train],
+            valset=[task.name for task in self.selection], reflection_strategy=self,
+            module_selector="all", reflection_minibatch_size=len(self.train),
             candidate_selection_strategy="pareto", sampling_strategy=IndependentSampling(self.budget.mutations),
-            max_metric_calls=len(SELECTION) + self.budget.challengers * (2 * len(TRAIN) + len(SELECTION)),
+            max_metric_calls=len(self.selection) + self.budget.challengers * (2 * len(self.train) + len(self.selection)),
             seed=seed, stop_callbacks=lambda _: self.failure is not None or len(self.generations) >= self.budget.generations,
             skip_perfect_score=False, cache_evaluation=False, logger=self, callbacks=[self],
         )
@@ -518,8 +533,8 @@ class GepaResearchAdapter:
         best = m1.BASELINE_AGENT
         gate = {"decision": "retain", "reason": "no_challenger_selected"}
         if challenger != best:
-            reference = _selection_record(self.episodes.evaluate(best, SELECTION))
-            selected = _selection_record(self.episodes.evaluate(challenger, SELECTION))
+            reference = _selection_record(self.episodes.evaluate(best, self.selection))
+            selected = _selection_record(self.episodes.evaluate(challenger, self.selection))
             gate = m1.decide_acceptance(reference, selected)
             if gate["decision"] == "accepted":
                 best = challenger
@@ -529,16 +544,17 @@ class GepaResearchAdapter:
                 "metric_calls": result.total_metric_calls, "candidates": result.candidates, "parents": result.parents,
                 "candidate_agent_sha256": [m1.agent_hash(self.agents[m1.content_hash(c)]) for c in result.candidates],
                 "validation_fitness": result.val_aggregate_scores, "best_index": result.best_idx,
-                "validation_by_episode": [{task.name: scores[i] for i, task in enumerate(SELECTION)}
+                "validation_by_episode": [{task.name: scores[i] for i, task in enumerate(self.selection)}
                                           for scores in result.val_subscores],
-                "pareto_front": {SELECTION[key].name: sorted(front)
+                "pareto_front": {self.selection[key].name: sorted(front)
                                  for key, front in result.per_val_instance_best_candidates.items()},
                 "generations": self.generations,
             },
         }
 
     def log(self, message):
-        self.episodes.journal.append("gepa_log", {"message": message})
+        if self.record_event is None:
+            self.episodes.journal.append("gepa_log", {"message": message})
 
 
 def _bounded_openrouter(agent, request, *, runtime, worker_dir):
