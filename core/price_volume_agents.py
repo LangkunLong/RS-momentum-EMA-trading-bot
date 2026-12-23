@@ -127,6 +127,23 @@ PROPOSAL_SCHEMA: dict[str, Any] = {
     },
 }
 
+EPISODE_PROPOSAL_SCHEMA: dict[str, Any] = {
+    **PROPOSAL_SCHEMA,
+    "required": [*PROPOSAL_SCHEMA["required"], "grounding"],
+    "properties": {
+        **PROPOSAL_SCHEMA["properties"],
+        "grounding": {
+            "type": "object", "additionalProperties": False,
+            "required": ["predicted_parent_policy_hash", "predicted_changes", "prior_tested_field"],
+            "properties": {
+                "predicted_parent_policy_hash": {"type": "string"},
+                "predicted_changes": PROPOSAL_SCHEMA["properties"]["changes"],
+                "prior_tested_field": {"type": ["string", "null"], "enum": [None, *STRATEGY_GRAMMAR]},
+            },
+        },
+    },
+}
+
 REVISION_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -244,6 +261,20 @@ def validate_strategy_proposal(
         raise InvalidWorkerOutput("proposal could not be represented by the fixed policy") from exc
 
 
+def _resolve_sequential_action(
+    value: object, request: dict[str, Any], available: dict[str, PolicySpec],
+) -> tuple[PolicySpec | None, PolicySpec | None, str]:
+    """Resolve a submitted parent from the controller's allowlist before validating the edit."""
+    parent_hash = value.get("parent_policy_hash") if isinstance(value, dict) else None
+    parent = available.get(parent_hash) if isinstance(parent_hash, str) else None
+    if parent is None:
+        return None, None, "sequential proposal named an unavailable parent"
+    try:
+        return parent, validate_strategy_proposal(value, context=request, parent_policy=parent), "valid"
+    except InvalidWorkerOutput as exc:
+        return parent, None, str(exc)
+
+
 def _validate_prediction(prediction: object, feedback: dict | None, evidence_ids: list[str]) -> None:
     required = {"rationale", "metric", "direction", "minimum_effect", "prior_verdict"}
     if not isinstance(prediction, dict) or set(prediction) != required:
@@ -330,6 +361,8 @@ def validate_agent_revision(
 def _worker_schema_for_request(request: dict[str, Any]) -> dict[str, Any]:
     if request.get("phase") == "self_revision":
         return REVISION_SCHEMA
+    if request.get("experiment_contract") == "grounded-price-volume/v1":
+        return EPISODE_PROPOSAL_SCHEMA
     return PROPOSAL_SCHEMA
 
 
@@ -930,12 +963,15 @@ def _policy_receipts(
     start: str,
     end: str,
     receipt_prefix: str,
+    receipt_scope_sha256: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     results: dict[str, dict[str, Any]] = {}
     digest = policy_hash(policy)
     for scenario in (BASE_COST_SCENARIO, STRESS_COST_SCENARIO):
         event_id = f"{receipt_prefix}:{scenario.scenario_id}"
         evaluation_key = f"{start}:{end}:{digest}:{scenario.scenario_id}"
+        if receipt_scope_sha256 is not None:
+            evaluation_key = f"{receipt_scope_sha256}:{evaluation_key}"
         exact = journal.find("policy_evaluated", "event_id", event_id)
         matching = exact or journal.find("policy_evaluated", "evaluation_key", evaluation_key)
         if matching:
@@ -943,14 +979,23 @@ def _policy_receipts(
             if previous.get("evaluation_key") != evaluation_key:
                 raise CampaignBlocked(f"saved policy evaluation does not match {event_id}")
             existing = previous["result"]
+            if receipt_scope_sha256 is not None and (
+                previous.get("scope_sha256") != receipt_scope_sha256
+                or previous.get("policy_hash") != digest
+                or previous.get("result_sha256") != content_hash(existing)
+            ):
+                raise CampaignBlocked(f"saved receipt identity or digest changed for {event_id}")
             if not exact:
                 _event_once(journal, "policy_evaluation_reused", event_id, {
                     "evaluation_key": evaluation_key, "source_event_id": previous["event_id"],
                 })
         else:
             existing = evaluate_policy(data, policy, start=start, end=end, friction_scenario=scenario)
+            binding = {} if receipt_scope_sha256 is None else {
+                "scope_sha256": receipt_scope_sha256, "result_sha256": content_hash(existing),
+            }
             _event_once(journal, "policy_evaluated", event_id, {
-                "policy_hash": digest, "evaluation_key": evaluation_key, "result": existing,
+                "policy_hash": digest, "evaluation_key": evaluation_key, "result": existing, **binding,
             })
         results[scenario.scenario_id] = existing
     return results
@@ -1400,19 +1445,12 @@ def _sequential_proposal(
     reason = response.get("status", "unknown_worker_status")
     if response.get("status") == "complete" and isinstance(response.get("response"), dict):
         output = response["response"]
-        parent_hash = output.get("parent_policy_hash")
-        chosen = available.get(parent_hash) if isinstance(parent_hash, str) else None
-        if chosen is None:
-            reason = "sequential proposal named an unavailable parent"
-        else:
-            try:
-                policy = validate_strategy_proposal(output, context=request, parent_policy=chosen)
-                if policy_hash(policy) in available:
-                    raise InvalidWorkerOutput("sequential proposal repeats an already measured policy")
+        chosen, policy, reason = _resolve_sequential_action(output, request, available)
+        if policy is not None:
+            if policy_hash(policy) in available:
+                reason = "sequential proposal repeats an already measured policy"
+            else:
                 valid = True
-                reason = "valid"
-            except InvalidWorkerOutput as exc:
-                reason = str(exc)
     elif response.get("status") not in {"malformed_response", "response_too_large", "missing_final_message"}:
         raise CampaignBlocked(f"sequential worker/runtime/tool failure blocks campaign: {reason}")
 
