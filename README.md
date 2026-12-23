@@ -10,6 +10,59 @@ Historical data is our reproducible experimental testbed for validating the rese
 
 The trading bot is the first real-world application of a broader autonomous systems optimization initiative. We favor leveraging existing open-source tools, model-agnostic interfaces, and proven optimization techniques over duplicating existing frameworks. The [parent roadmap (#174)](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/174) is the source of truth for project objectives, milestones, and scope.
 
+## Target system architecture
+
+The system has two nested research loops and a separately controlled application/acceptance path. The diagram describes the **intended architecture**, not a claim that every component is operational or validated.
+
+```mermaid
+flowchart TB
+    DATA["Market data<br/>Historical development testbed / new point-in-time observations"]
+    P0["Incumbent strategy<br/>P0 initially"]
+
+    subgraph INNER["INNER LOOP — strategy research · M1 (#168)"]
+        R["Research agent<br/>A0 or revised instructions + notes<br/>Model via OpenRouter"]
+        H["Hypothesis + controlled strategy change"]
+        B["Deterministic backtest engine<br/>Returns, drawdown, trades, costs"]
+        S["Strategy evaluation · #177<br/>Score a single experiment + constraints"]
+        J["Experiment journal + diagnostics · #171<br/>Receipts, predictions, outcomes, usage"]
+        C["Persistent memory + context · #171<br/>Retrieve relevant evidence within budget"]
+        R --> H --> B --> S
+        B -->|raw receipts| J
+        S -->|scored outcomes| J
+        J --> C -->|evidence for next hypothesis| R
+    end
+
+    subgraph OUTER["OUTER LOOP — researcher improvement"]
+        F["Researcher evaluation / fitness · #178<br/>Score a research episode + resources"]
+        O["Researcher optimization · #172<br/>Custom M1 revision search vs GEPA"]
+        A["Independent researcher acceptance<br/>Freeze accepted version or retain incumbent"]
+        F --> O
+        O -->|finalist| A
+    end
+
+    DATA -->|authorized observations| B
+    DATA --> C
+    P0 -->|reference policy| H
+    J -->|eligible episode evidence| F
+    O -->|candidate instructions + notes| R
+    A -->|accepted researcher version| R
+
+    subgraph APP["APPLICATION — independent adaptation · #174"]
+        V["Strategy validation<br/>Independent prospective evidence, risk + costs"]
+        P["Paper trading<br/>Planned; separately authorized"]
+        V -.->|after separate approval| P
+    end
+
+    S -->|candidate evidence| V
+    V -.->|accepted strategy only| P0
+```
+
+- **Inner loop:** the researcher experiments on the strategy. The backtester measures what happened; strategy evaluation (#177) scores the individual outcome. Diagnostics and memory (#171) inform the next hypothesis.
+- **Outer loop:** researcher evaluation (#178) measures how well an instruction/notes candidate conducts a research episode. M1's custom revision mechanism or GEPA (#172) searches for better researchers using that fitness signal. Researcher revision acceptance is separate from strategy acceptance.
+- **Application:** the independent validation gate (#174) governs strategy changes and prospective deployment. Historical data is an engineering testbed; new market observations are the eventual source of continual adaptation. Dotted arrows denote planned, separately authorized promotion/deployment, not current automated capabilities.
+
+The deterministic evaluator, underlying data, versioned objectives, independent validation and resource limits are controller-owned. Neither the researcher nor GEPA may change them during a campaign or access sealed audit evidence. Independent validation traces are not fed back into optimization. No automatic live-capital deployment is implied.
+
 ## Target research loop
 
 1. Observe point-in-time market data and relevant historical experimental evidence.
@@ -22,22 +75,26 @@ The trading bot is the first real-world application of a broader autonomous syst
 
 ## Roadmap
 
-| Milestone | Status |
+| Milestone / workstream | Status and next action |
 | --- | --- |
-| [#168: Establish a functioning research loop (M1)](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/168) | Operational; independent acceptance review pending |
-| [#171: Improve experimental diagnostics and evidence-driven research](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/171) | Feedback baseline merged; broader retrieval remains open |
-| [#172: Evaluate GEPA for researcher optimization](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/172) | [Paused after historical evaluation](docs/current-research/gepa-comparison.md#historical-results-and-pause) |
+| [#168: Establish a functioning research loop (M1)](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/168) | Operational; independent acceptance of frozen campaign evidence pending |
 | [#173: Simplify the active repository](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/173) | Cleanup merged |
-| Broader research capabilities and long-horizon context | Planned |
-| [Forward-market research](docs/current-research/price-volume-shadow.md) | Bounded observation and simulation with frozen A0 |
-| Independently validated paper-trading integration | Planned |
-| Reusable optimization components and a second application | Planned, where justified by evidence |
+| [#171: Diagnostics, memory and context](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/171) | Deterministic diagnostics and cross-session memory merged; bounded long-running workflow validation next |
+| [#177: Strategy scoring and risk-aware evaluation](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/177) | **Research priority:** literature review and zero-inference score-landscape diagnosis |
+| [#178: Researcher evaluation and fitness](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/178) | **Research priority:** literature review and episode fitness design; coordinate with #177 |
+| [#172: Researcher optimization (GEPA vs M1)](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/172) | Multi-generation adapter merged; [historical comparison inconclusive and paused](docs/current-research/gepa-comparison.md#historical-results-and-pause) pending #177 and #178 |
+| Integrate validated components / expand research capabilities | Planned; compare frozen A0, M1 and GEPA with approved evaluation contracts and matched resources; expand grammar only if justified |
+| [#174: Forward-market research and continual adaptation](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/174) | [Bounded read-only shadow observation and simulation](docs/current-research/price-volume-shadow.md) implemented using frozen A0/P0; ongoing adaptation and independent promotion unproven |
+| Independently validated paper-trading integration | Planned; separately authorized |
+| Reusable autonomous systems optimization framework | Planned after end-to-end evidence; second non-trading test environment where justified |
+
+**Next:** run #177 and #178's research/offline work in parallel (the latter consumes the former's proposed scoring contract), and separately validate #171's existing memory implementation. Keep #172 paused until evaluation designs and budgets are reviewed. Preserve M1's original scoring and receipts as versioned controls rather than changing them to manufacture improvement.
 
 ## Current implementation
 
 M1 is a working, bounded historical research loop: a deterministic price/volume evaluator, a single research controller, an approved OpenRouter model transport, and an append-only SQLite campaign journal. A real model-authored campaign demonstrated hypothesis generation, experimental evaluation, and feedback-informed refinement. The attempted revision of the research policy was rejected, so the original researcher (A0) remains the baseline. Sustained researcher self-improvement, live-market adaptation, and trading performance that generalizes have not yet been demonstrated.
 
-The forward workflow freezes the cohort, market feed, and prospective window. It uses M1's frozen A0 to propose one policy change and the deterministic evaluator to compare it with P0 and a seeded control. A follow-up can use receipt-linked diagnostics from the preceding settled trial. Research memory (#171) and researcher self-improvement (#172) remain separate workstreams.
+The forward workflow freezes the cohort, market feed, and prospective window. It uses M1's frozen A0 to propose one policy change and the deterministic evaluator to compare it with P0 and a seeded control. A follow-up can use receipt-linked diagnostics from the preceding settled trial. Research memory (#171) and researcher self-improvement (#172) remain separate workstreams. The deterministic cross-session memory adapter and multi-generation GEPA adapter are both merged; meaningful researcher improvement has not been established. #177 and #178 own the new strategy-level scoring and researcher-level evaluation research.
 
 The [M1 closeout](docs/current-research/m1-closeout.md) records what the historical campaign established and its limits. Its frozen campaign source is [`70d4b1d8d362ecc8c1178373b34faf3795407492`](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/tree/70d4b1d8d362ecc8c1178373b34faf3795407492); the retrospective complete-bar ticker selection limits conclusions about performance or researcher improvement. See the [operating guide](docs/current-research/m1-operation.md) for the chronology, contracts, approvals, and evidence requirements. The [design](docs/current-research/price-volume-m1-spec.md) and [implementation plan](docs/current-research/price-volume-m1-implementation-plan.md) are historical documents and may describe superseded arrangements.
 
@@ -81,7 +138,9 @@ Use `prepare` to create a separate pre-audit prefix; see the [operating guide](d
 
 - `price_volume_research.py`: inspect, prepare, run, resume, audit and report CLI.
 - `core/price_volume_agents.py`: controller, campaign journal, validation and evidence lineage.
-- `core/price_volume_research.py` and `core/backtest_fills.py`: data verification, causal evaluator and fill costs.
+- `core/price_volume_research.py` and `core/backtest_fills.py`: data verification, causal evaluator and fill costs; the existing strategy utility and researcher score are in `core/price_volume_research.py` (#177 / #178).
+- `core/price_volume_feedback.py`, `core/price_volume_feedback_memory.py`, and `core/price_volume_feedback_report.py`: receipt-linked feedback studies and persistent memory (#171).
+- `core/price_volume_gepa.py` and `scripts/gepa_research.py`: optional multi-generation GEPA comparison (#172).
 - `core/price_volume_model.py`: bounded OpenRouter and OpenAI transports.
 - `price_volume_shadow.py`: prepare the evidence, preregister one proposal, collect observations, simulate, and inspect results.
 - `scripts/`: complete-bar derivation and offline scripted demonstration.
