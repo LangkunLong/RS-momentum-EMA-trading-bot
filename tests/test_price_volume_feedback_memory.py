@@ -81,10 +81,32 @@ def test_persistent_memory_is_scoped_and_replays_after_source_growth_and_relocat
     usage = arms["deterministic"]["historical_feedback"]
     assert usage["prior_session_shown"] and usage["negative_cited"]
     assert arms["enriched"]["dispatches"] == arms["deterministic"]["dispatches"] == 4
+    assert arms["enriched"]["candidate_scenario_evaluations"] == 6
+    assert arms["deterministic"]["candidate_scenario_evaluations"] == 0
+    assert arms["deterministic"]["receipt_cache_hits"] == 6
+    assert arms["deterministic"]["comparable"] == arms["enriched"]["comparable"] == 3
+    assert arms["deterministic"]["duplicates"] == arms["enriched"]["duplicates"] == 1
     [first] = [selection for selection in usage["selections"] if selection["event_id"] == "proposal:1"]
     assert first["packed"] == first["shown"] == first["cited"]
     assert len(first["retrieved"]) == 8
     assert first["omitted_by_budget"] > 0
+    deterministic = m1.CampaignJournal(output / "pair-1" / "deterministic")
+    [reused] = deterministic.find("policy_evaluation_reused", "event_id", "proposal:1:base")
+    source = reused["payload"]["source"]
+    policy_hash = reused["payload"]["policy_hash"]
+    assert all(item["policy_hash"] != policy_hash for item in historical["historical_feedback"]["items"])
+    [original] = donor_journals[source["journal_id"]].find("policy_evaluated", "event_id", source["receipt_id"])
+    assert source["sequence"] == original["sequence"]
+    assert source["receipt_sha256"] == m1.content_hash(original["payload"]["result"])
+    assert reused["payload"]["result"] == original["payload"]["result"]
+
+    # A session that reused receipts still supplies finalized evidence and reusable results.
+    next_snapshot = tmp_path / "next-snapshot.json"
+    freeze_memory_snapshot(next_snapshot, [deterministic.directory])
+    identity = deterministic.read("campaign_started")[0]["payload"]["identity"]
+    next_index = {}
+    load_memory_snapshot(next_snapshot, output=tmp_path / "next", identity=identity, receipt_index=next_index)
+    assert next_index[policy_hash].receipts["base"]["receipt_sha256"] == source["receipt_sha256"]
 
     # A later proposal, as well as unrelated protected data, is outside the
     # pinned prefix. A moved source still resolves to its original identity.
@@ -122,6 +144,13 @@ def test_snapshot_rejects_search_scope_changes_and_mutation(development, tmp_pat
     assert duplicate["duplicate_of"] == records[0]["evidence_id"]
     assert duplicate["hypothesis_outcome"]["verdict"] == "inconclusive"
     assert duplicate["receipts"] == {}
+    old_runtime_index = {}
+    _, old_runtime_records = load_memory_snapshot(
+        snapshot, output=tmp_path / "new", identity={**scope, "pandas_version": "other"},
+        receipt_index=old_runtime_index,
+    )
+    assert old_runtime_records == records
+    assert not old_runtime_index
 
     # Change a non-projected event inside the manifest's exact frozen prefix.
     # Provenance checking covers it even though it never reaches the model.

@@ -7,12 +7,13 @@ import json
 import sqlite3
 from collections.abc import Iterable, Sequence
 from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import core.price_volume_agents as m1
 from core.price_volume_diagnostics import DIAGNOSTIC_VERSION
-from core.price_volume_research import PolicySpec
+from core.price_volume_research import BASE_COST_SCENARIO, STRESS_COST_SCENARIO, PolicySpec, _scenario_dict
 
 STUDY_KIND = "issue_171_diagnostic_feedback"
 MEMORY_VERSION = 1
@@ -20,8 +21,18 @@ MEMORY_BYTES = 3 * 1024
 MAX_CANDIDATES = 8
 MEMORY_ARMS = ("deterministic", "recent")
 SOURCE_ARMS = ("aggregate", "enriched", "history", *MEMORY_ARMS)
-SCENARIOS = ("base", "stress")
+SCENARIOS = {
+    scenario.scenario_id: _scenario_dict(scenario) for scenario in (BASE_COST_SCENARIO, STRESS_COST_SCENARIO)
+}
 NEGATIVE_FINDINGS = frozenset({"refuted", "duplicate", "no_gated_gain"})
+
+
+@dataclass(frozen=True)
+class ArchivedEvaluation:
+    database: Path
+    journal_id: str
+    policy_hash: str
+    receipts: dict[str, dict[str, Any]]
 
 
 def _scope(identity: dict[str, Any]) -> dict[str, Any]:
@@ -33,7 +44,7 @@ def _scope(identity: dict[str, Any]) -> dict[str, Any]:
         )},
         "source_hashes": {name: identity["source_hashes"][name] for name in (
             "core/backtest_fills.py", "core/price_volume_research.py",
-            "core/price_volume_agents.py", "core/price_volume_diagnostics.py",
+            "core/price_volume_diagnostics.py",
         )},
     }
 
@@ -48,7 +59,8 @@ def _measured_receipt(sequence: int, payload: dict[str, Any], scope: dict[str, A
     if (
         [result["start"], result["end"]] != scope["panel"]
         or result["input_hashes"] != scope["input_hashes"]
-        or scenario not in SCENARIOS
+        or result["scenario"] != SCENARIOS.get(scenario)
+        or m1.policy_hash(PolicySpec(**result["policy"])) != payload["policy_hash"]
         or not payload["event_id"].endswith(f":{scenario}")
     ):
         raise ValueError("historical receipt is outside its declared development scope")
@@ -159,7 +171,7 @@ def _project(
 def _read_source(
     database: Path, *, through: int | None = None, before_slot: int | None = None,
     expected_scope: dict[str, Any] | None = None,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+) -> tuple[dict[str, Any], list[dict[str, Any]], tuple[str | None, str | None]]:
     """Read only the authorized source prefix inside one read transaction."""
     try:
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
@@ -173,7 +185,7 @@ def _read_source(
             if (
                 start.get("schema_version") != 1
                 or identity.get("kind") != STUDY_KIND
-                or identity.get("version") not in (1, 2)
+                or identity.get("version") not in (1, 2, 3)
                 or identity.get("arm") not in SOURCE_ARMS
                 or identity.get("panel") != list(m1.PANEL_RANGES["development"])
                 or identity.get("diagnostic_version") != DIAGNOSTIC_VERSION
@@ -181,6 +193,7 @@ def _read_source(
             ):
                 raise ValueError("memory source must be an A0 development feedback model-arm journal")
             scope = _scope(identity)
+            runtime = identity.get("python_version"), identity.get("pandas_version")
             if expected_scope is not None and m1.content_hash(scope) != m1.content_hash(expected_scope):
                 raise ValueError("memory source does not match the study's data and evaluator scope")
 
@@ -191,7 +204,7 @@ def _read_source(
                     (before_slot, before_slot),
                 ).fetchone()
             if through is None and before_slot is not None:
-                return {}, []
+                return {}, [], runtime
             boundary = connection.execute("SELECT event_type FROM events WHERE sequence=?", (through,)).fetchone()
             if boundary != ("feedback_proposal",):
                 raise ValueError("memory source cutoff must be a finalized proposal event")
@@ -209,7 +222,7 @@ def _read_source(
                 digest.update(body.encode())
                 if kind not in {
                     "feedback_session", "dispatch_intent", "worker_settled",
-                    "policy_evaluated", "diagnostic_packet", "feedback_proposal",
+                    "policy_evaluated", "policy_evaluation_reused", "diagnostic_packet", "feedback_proposal",
                 }:
                     continue
                 payload = json.loads(body)
@@ -225,6 +238,11 @@ def _read_source(
                     settlements[payload["call_id"]] = payload["result"]
                 elif kind == "policy_evaluated":
                     receipts[payload["event_id"]] = _measured_receipt(sequence, payload, scope)
+                elif kind == "policy_evaluation_reused" and "result" in payload:
+                    receipt = _measured_receipt(sequence, payload, scope)
+                    if receipt["receipt_sha256"] != payload["source"]["receipt_sha256"]:
+                        raise ValueError("reused receipt differs from its source")
+                    receipts[payload["event_id"]] = receipt
                 elif kind == "diagnostic_packet":
                     packets[payload["event_id"]] = payload["scenarios"]
                 elif kind == "feedback_proposal":
@@ -245,7 +263,10 @@ def _read_source(
                     ))
                     for scenario in SCENARIOS:
                         receipts.pop(f"{event_id}:{scenario}", None)
-            return {"through_sequence": through, "journal_id": journal_id, "prefix_sha256": digest.hexdigest()}, records
+            return (
+                {"through_sequence": through, "journal_id": journal_id, "prefix_sha256": digest.hexdigest()},
+                records, runtime,
+            )
     except (KeyError, TypeError, ValueError, sqlite3.Error) as exc:
         raise m1.CampaignBlocked(f"cannot admit memory source {database}: {exc}") from exc
 
@@ -264,7 +285,7 @@ def freeze_memory_snapshot(path: Path, sources: Sequence[Path]) -> dict[str, Any
     pinned = []
     for directory in sources:
         database = directory.resolve() / "events.sqlite3"
-        prefix, _ = _read_source(database)
+        prefix, _, _ = _read_source(database)
         if any(entry["journal_id"] == prefix["journal_id"] for entry in pinned):
             raise ValueError("memory snapshot includes the same journal more than once")
         pinned.append({"journal": str(database), **prefix})
@@ -276,6 +297,7 @@ def freeze_memory_snapshot(path: Path, sources: Sequence[Path]) -> dict[str, Any
 
 def load_memory_snapshot(
     path: Path, *, output: Path, identity: dict[str, Any],
+    receipt_index: dict[str, ArchivedEvaluation] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     manifest = json.loads(path.read_text(encoding="utf-8"))
     sources = manifest.get("sources") if isinstance(manifest, dict) else None
@@ -296,15 +318,57 @@ def load_memory_snapshot(
         raise m1.CampaignBlocked("invalid memory snapshot manifest")
     records = []
     scope = _scope(identity)
+    runtime = identity.get("python_version"), identity.get("pandas_version")
+    compatible_receipts = {}
+    conflicts = set()
     for source in sources:
         database = (path.parent / source["journal"]).resolve()
         if database == output or database.is_relative_to(output):
             raise m1.CampaignBlocked("memory snapshot cannot include an active study arm")
-        prefix, rows = _read_source(database, through=source["through_sequence"], expected_scope=scope)
+        prefix, rows, source_runtime = _read_source(database, through=source["through_sequence"], expected_scope=scope)
         if any(source[key] != value for key, value in prefix.items()):
             raise m1.CampaignBlocked(f"memory source prefix changed for {database}")
         records.extend(rows)
+        if receipt_index is not None and source_runtime == runtime and all(runtime):
+            for row in rows:
+                receipts = row["receipts"]
+                if receipts.keys() != SCENARIOS.keys() or any(r["status"] != "complete" for r in receipts.values()):
+                    continue
+                digest = row["policy_hash"]
+                previous = compatible_receipts.get(digest)
+                if previous is not None and any(
+                    receipts[scenario]["receipt_sha256"] != previous.receipts[scenario]["receipt_sha256"]
+                    for scenario in SCENARIOS
+                ):
+                    conflicts.add(digest)
+                compatible_receipts[digest] = ArchivedEvaluation(database, source["journal_id"], digest, receipts)
+    if receipt_index is not None:
+        receipt_index.update({key: value for key, value in compatible_receipts.items() if key not in conflicts})
     return manifest["snapshot_sha256"], records
+
+
+def read_archived_receipts(evaluation: ArchivedEvaluation) -> dict[str, dict[str, Any]]:
+    """Load only the matched pair of full results and verify their pinned hashes."""
+    receipts = {}
+    try:
+        with closing(sqlite3.connect(evaluation.database.as_uri() + "?mode=ro", uri=True)) as connection:
+            connection.execute("BEGIN")
+            for scenario, source in evaluation.receipts.items():
+                row = connection.execute(
+                    "SELECT payload_json FROM events WHERE sequence=? "
+                    "AND event_type IN ('policy_evaluated', 'policy_evaluation_reused')", (source["sequence"],),
+                ).fetchone()
+                payload = json.loads(row[0]) if row else {}
+                if (
+                    payload.get("event_id") != source["receipt_id"]
+                    or payload.get("policy_hash") != evaluation.policy_hash
+                    or m1.content_hash(payload.get("result")) != source["receipt_sha256"]
+                ):
+                    raise ValueError(f"source receipt changed for {source['receipt_id']}")
+                receipts[scenario] = payload["result"]
+    except (ValueError, sqlite3.Error) as exc:
+        raise m1.CampaignBlocked(f"cannot reuse evaluation from {evaluation.database}: {exc}") from exc
+    return receipts
 
 
 def build_memory_index(connection: sqlite3.Connection, archived: Iterable[dict[str, Any]]) -> None:

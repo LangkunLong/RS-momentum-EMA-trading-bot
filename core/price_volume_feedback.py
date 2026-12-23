@@ -18,7 +18,8 @@ import pandas as pd
 import core.price_volume_agents as m1
 from core.price_volume_diagnostics import DIAGNOSTIC_VERSION, diagnostic_delta, project_receipt
 from core.price_volume_feedback_memory import (
-    MEMORY_ARMS, MEMORY_BYTES, MEMORY_VERSION, STUDY_KIND, build_memory_index, load_memory_snapshot, retrieve_memory,
+    MEMORY_ARMS, MEMORY_BYTES, MEMORY_VERSION, STUDY_KIND, ArchivedEvaluation, build_memory_index,
+    load_memory_snapshot, read_archived_receipts, retrieve_memory,
 )
 from core.price_volume_model import _openrouter_schema, budget_reservation, invoke_openrouter
 from core.price_volume_research import PolicySpec, load_existing_data, research_prefix_digest, research_utility, retrospective_universe
@@ -32,7 +33,7 @@ COMPARISONS = {
 PAIRS = 3
 SLOTS = 4
 PANEL = m1.PANEL_RANGES["development"]
-STUDY_VERSION = 2
+STUDY_VERSION = 3
 BASELINE_ID = "p0:development"
 SCENARIOS = ("base", "stress")
 DETAIL_PRIORITY = (
@@ -93,10 +94,24 @@ def _identity(data_root: Path, data: dict[str, Any], pairs: int) -> dict[str, An
 
 def _evaluate(
     journal: m1.CampaignJournal, experiment_id: str, policy: PolicySpec, data: dict[str, Any],
+    *, archived: ArchivedEvaluation | None = None,
 ) -> dict[str, Any]:
-    receipts = m1._policy_receipts(
-        journal, data=data, policy=policy, start=PANEL[0], end=PANEL[1], receipt_prefix=experiment_id,
-    )
+    if archived is None:
+        receipts = m1._policy_receipts(
+            journal, data=data, policy=policy, start=PANEL[0], end=PANEL[1], receipt_prefix=experiment_id,
+        )
+    else:
+        receipts = read_archived_receipts(archived)
+        for scenario, result in receipts.items():
+            event_id = f"{experiment_id}:{scenario}"
+            source = archived.receipts[scenario]
+            payload = {
+                "policy_hash": archived.policy_hash, "result": result,
+                "source": {"journal_id": archived.journal_id, **source},
+            }
+            saved = m1._event_once(journal, "policy_evaluation_reused", event_id, payload)
+            if saved != {"event_id": event_id, **payload}:
+                raise m1.CampaignBlocked(f"replayed receipt reuse differs for {event_id}")
     matches = journal.find("diagnostic_packet", "event_id", experiment_id)
     if matches:
         diagnostics = matches[0]["payload"]["scenarios"]
@@ -258,6 +273,7 @@ def _request(
 def _record_proposal(
     journal: m1.CampaignJournal, call_id: str, slot: int, parents: dict[str, PolicySpec],
     request: dict[str, Any], result: dict[str, Any], evaluations: dict[str, dict[str, Any]], data: dict[str, Any],
+    *, receipt_index: dict[str, ArchivedEvaluation],
 ) -> dict[str, Any]:
     status = result["status"]
     if status != "complete" and status not in PROPOSAL_FAILURES:
@@ -286,8 +302,8 @@ def _record_proposal(
     utility = p0_utility = {"comparable": False, "utility": None, "reason": "proposal_not_evaluated"}
     if duplicate_of is not None:
         status_reason = "duplicate_policy"
-    elif policy is not None:
-        evaluation = _evaluate(journal, evidence_id, policy, data)
+    elif candidate_hash is not None:
+        evaluation = _evaluate(journal, evidence_id, policy, data, archived=receipt_index.get(candidate_hash))
         evaluations[candidate_hash] = evaluation
         utility = research_utility(evaluations[parent_hash]["receipts"], evaluation["receipts"])
         p0_utility = research_utility(evaluations[m1.policy_hash(PolicySpec())]["receipts"], evaluation["receipts"])
@@ -352,6 +368,7 @@ def _control(
 def _run_model_arms(
     output: Path, identity: dict[str, Any], data: dict[str, Any], baseline: dict[str, Any],
     worker: Callable[..., dict[str, Any]], runtime: dict[str, Any], memory: sqlite3.Connection,
+    receipt_index: dict[str, ArchivedEvaluation],
 ) -> None:
     run_identity = {**identity, "model_runtime": m1._runtime_identity(runtime)}
     p0_hash = m1.policy_hash(PolicySpec())
@@ -416,6 +433,7 @@ def _run_model_arms(
                 )
                 previous[arm] = _record_proposal(
                     journal, call_id, slot, parents, request, result, evaluations[arm], data,
+                    receipt_index=receipt_index if arm in MEMORY_ARMS else {},
                 )
 
 
@@ -442,8 +460,11 @@ def run_feedback_study(
     identity = _identity(data_root, data, pairs)
     identity["comparison"] = comparison
     archived = []
+    receipt_index = {}
     if memory_snapshot is not None:
-        digest, archived = load_memory_snapshot(memory_snapshot.resolve(), output=output, identity=identity)
+        digest, archived = load_memory_snapshot(
+            memory_snapshot.resolve(), output=output, identity=identity, receipt_index=receipt_index,
+        )
         identity["memory_snapshot_sha256"] = digest
     runtime = None
     if worker is not None:
@@ -473,4 +494,4 @@ def run_feedback_study(
         if worker is not None:
             with closing(sqlite3.connect(":memory:")) as memory:
                 build_memory_index(memory, archived)
-                _run_model_arms(output, identity, data, baseline, worker, runtime, memory)
+                _run_model_arms(output, identity, data, baseline, worker, runtime, memory, receipt_index)

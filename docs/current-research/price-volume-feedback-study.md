@@ -34,6 +34,8 @@ A snapshot pins each donor through its last finalized proposal, with an ordered 
 
 Structured ranking prefers recorded parent lineage, matching strategy fields and prediction metrics, measured outcomes, and negative evidence, then uses the manifest order and journal sequence for recency. The prompt includes the typed prediction, measured verdict, receipt references, and scope. Full rationale text stays in its original settlement. Duplicates and invalid or incomplete work have distinct labels. Historical evidence does not add proposal parents or change the predecessor verdict requirement. The journals record eligibility, retrieval, omissions, prompt exposure, and citations separately. Replay reconstructs the same requests and reuses their settled responses. Version 1 reports remain readable. Resume a prior version's study on its pinned source revision.
 
+After validating a proposal in a memory arm, the controller also checks the full policy against the approved snapshot, including records omitted from the prompt. It reuses complete base and stress receipts when the data, panel, evaluator, cost scenarios, and Python and pandas versions match. If complete receipt pairs conflict, the controller evaluates the policy again. It computes the new proposal's verdict against its own parent and prediction. The report counts reused scenarios as `receipt_cache_hits` separately from `candidate_scenario_evaluations`. Each reused result retains the donor journal identity, receipt ID, sequence, and digest.
+
 ## Read and score
 
 ```sh
@@ -42,7 +44,7 @@ python price_volume_feedback.py report --output "$feedback_study" --review-packe
 python price_volume_feedback.py report --output "$feedback_study" --reviews reviews.json
 ```
 
-Each chain has a separate SQLite journal. The root journal stores P0 and study settings. A `diagnostic_packet` links each projection to its `policy_evaluated` receipt by event ID and canonical SHA-256. The dispatch intent retains the exact canonical input and model settings before evaluation. The provider framing and schema follow from the pinned transport source. The response and usage are separate settlement events.
+Each chain has a separate SQLite journal. The root journal stores P0 and study settings. A `diagnostic_packet` links each projection to its `policy_evaluated` or `policy_evaluation_reused` receipt by event ID and canonical SHA-256. The dispatch intent retains the exact canonical input and model settings before evaluation. The provider framing and schema follow from the pinned transport source. The response and usage are separate settlement events.
 
 The review export shows the information visible before each comparable experiment, the proposed change and its prediction. Hand reviewers a copy of this export without the outcome report. Save one object per exported review ID with a Boolean for each of the four rubric keys listed in the export. Check the factual citation, rationale for one isolated change, falsifiable prediction, and measurement that distinguishes the proposed explanation. A complete four-pass review counts even if the hypothesis was refuted. Record adjudicated votes after reconciling reviewer disagreement. The report leaves informative yield null until all reviewable slots for that arm have scores. Invalid, duplicate or noncomparable slots stay in the denominator. Inspect paired results, metered tokens and costs, and the listed prior references before interpreting any difference.
 
