@@ -19,6 +19,15 @@ from core.price_volume_agents import (
     campaign_report,
     run_campaign,
 )
+from core.price_volume_episodes import (
+    MODES,
+    EpisodeSpec,
+    episode_report,
+    plan_openrouter_pair,
+    run_episode,
+    run_openrouter_pair,
+    seeded_worker,
+)
 from core.price_volume_model import invoke_openrouter, invoke_responses, load_model_approval
 from core.price_volume_research import load_existing_data, prepare_research_prefix
 
@@ -52,6 +61,8 @@ def _parser() -> argparse.ArgumentParser:
     prepare_parser = subparsers.add_parser("prepare", help="export the chronological pre-audit bundle")
     prepare_parser.add_argument("--data-root", type=Path, required=True, help="original point-in-time source")
     prepare_parser.add_argument("--output", type=Path, required=True)
+    prepare_parser.add_argument("--end", default=PANEL_RANGES["selection"][1],
+                                help="inclusive cutoff session, no later than the M1 selection cutoff")
     prepare_parser.add_argument("--retrospective-smoke", action="store_true",
                                 help="permit full-period curated inputs for engineering evidence")
 
@@ -71,12 +82,52 @@ def _parser() -> argparse.ArgumentParser:
     for command in (run_parser, resume_parser, audit_parser):
         command.add_argument("--approval", type=Path, required=True,
                              help="operator-approved API model, token, execution and cost limits")
+    episode_parser = subparsers.add_parser("episode", help="run/resume one offline seeded experiment episode")
+    episode_parser.add_argument("--mode", required=True, choices=MODES)
+    episode_parser.add_argument("--seed", type=int, default=179)
+    episode_plan_parser = subparsers.add_parser("episode-plan", help="print an offline approval plan for both arms")
+    episode_smoke_parser = subparsers.add_parser("episode-smoke", help="run/resume an approved OpenRouter pair")
+    episode_smoke_parser.add_argument("--approved-plan-sha256", required=True)
+    for command in (episode_parser, episode_plan_parser, episode_smoke_parser):
+        command.add_argument("--data-root", required=True, type=Path)
+        command.add_argument("--output", required=True, type=Path)
+        command.add_argument("--start", required=True)
+        command.add_argument("--end", required=True)
+        command.add_argument("--slots", type=int, default=3)
+        command.add_argument("--draw-id", default="1")
+    for command in (episode_plan_parser, episode_smoke_parser):
+        command.add_argument("--approval", required=True, type=Path)
+    episode_report_parser = subparsers.add_parser("episode-report", help="rebuild one episode report from the journal")
+    episode_report_parser.add_argument("--output", required=True, type=Path)
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
+        if args.command == "episode-report":
+            with campaign_lock(args.output):
+                report = episode_report(args.output)
+            _json_line(report)
+            return 0 if report["status"] == "complete" else 2
+        if args.command in ("episode", "episode-plan", "episode-smoke"):
+            slots = EpisodeSpec(args.start, args.end, getattr(args, "mode", MODES[0]), args.slots, args.draw_id)
+            if args.command == "episode":
+                report = run_episode(
+                    args.output, data_root=args.data_root, spec=slots, worker=seeded_worker(args.seed),
+                    researcher_id=f"uniform-{args.seed}",
+                )
+            else:
+                approval = load_model_approval(args.approval, comparison=True)
+                if args.command == "episode-plan":
+                    _json_line(plan_openrouter_pair(args.output, args.data_root, slots, approval))
+                    return 0
+                report = run_openrouter_pair(
+                    args.output, args.data_root, slots, approval, approved_plan_sha256=args.approved_plan_sha256,
+                )
+            _json_line(report)
+            return 0 if report["status"] == "complete" else 2
+
         model_args = {}
         if getattr(args, "approval", None) is not None:
             approval = load_model_approval(args.approval)
@@ -84,11 +135,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             model_args = {"worker": worker, "runtime": {"approval": approval}}
         if args.command == "prepare":
             output = _safe_output(args.output, data_root=args.data_root)
+            if args.end > PANEL_RANGES["selection"][1]:
+                raise CampaignBlocked("prepare cutoff must be at or before the M1 selection cutoff")
             prepare_research_prefix(
-                args.data_root, output, end=PANEL_RANGES["selection"][1],
+                args.data_root, output, end=args.end,
                 retrospective_smoke=args.retrospective_smoke,
             )
-            _json_line({"research_bundle": str(output), "data_cutoff": PANEL_RANGES["selection"][1]})
+            _json_line({"research_bundle": str(output), "data_cutoff": args.end})
             return 0
         if args.command == "inspect":
             data = load_existing_data(args.data_root.resolve())

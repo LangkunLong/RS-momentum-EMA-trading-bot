@@ -119,6 +119,8 @@ The forward workflow freezes the cohort, market feed, and prospective window. It
 
 The [M1 closeout](docs/current-research/m1-closeout.md) records what the historical campaign established and its limits. Its frozen campaign source is [`70d4b1d8d362ecc8c1178373b34faf3795407492`](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/tree/70d4b1d8d362ecc8c1178373b34faf3795407492); the retrospective complete-bar ticker selection limits conclusions about performance or researcher improvement. See the [operating guide](docs/current-research/m1-operation.md) for the chronology, contracts, approvals, and evidence requirements. The [design](docs/current-research/price-volume-m1-spec.md) and [implementation plan](docs/current-research/price-volume-m1-implementation-plan.md) are historical documents and may describe superseded arrangements.
 
+The #179 Stage 1 runner supports fixed-P0 and multi-step price/volume experiments on a frozen development panel. Both modes use the same raw receipt evaluator, diagnostics, versioned scoring profiles and bounded journal. The [episode guide](docs/current-research/inner-loop-179.md) includes the reproducible synthetic comparison and an approval-ready OpenRouter feasibility plan.
+
 ## Setup and offline checks
 
 Use Python 3.11 or newer. Create a virtual environment and install dependencies:

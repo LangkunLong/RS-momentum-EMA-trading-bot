@@ -127,6 +127,7 @@ def _evaluate(
 def _add_diagnostics(
     fields: dict[str, Any], baseline: dict[str, Any], previous: dict[str, Any] | None,
     evaluations: dict[str, dict[str, Any]], byte_limit: int, *, reserve_memory: bool,
+    baseline_id: str = BASELINE_ID, fit_comparisons: bool = False,
 ) -> dict[str, Any]:
     context = {
         "version": DIAGNOSTIC_VERSION,
@@ -137,7 +138,7 @@ def _add_diagnostics(
         "omitted_details": [],
     }
     fields["diagnostics"] = context
-    groups = {BASELINE_ID: baseline["diagnostics"]}
+    groups = {baseline_id: baseline["diagnostics"]}
     if previous is not None and previous["valid"]:
         candidate = evaluations[previous["policy_hash"]]["diagnostics"]
         parent = evaluations[previous["parent_policy_hash"]]["diagnostics"]
@@ -146,7 +147,7 @@ def _add_diagnostics(
         # history item or widening the proposal's evidence allowlist.
         for scenario in SCENARIOS:
             context["candidate_minus_parent"][scenario] = diagnostic_delta(candidate[scenario], parent[scenario])
-            context["candidate_minus_p0"][scenario] = diagnostic_delta(candidate[scenario], groups[BASELINE_ID][scenario])
+            context["candidate_minus_p0"][scenario] = diagnostic_delta(candidate[scenario], groups[baseline_id][scenario])
 
     details = {}
     for experiment, diagnostics in groups.items():
@@ -164,7 +165,7 @@ def _add_diagnostics(
                 scenario: packet["details"][name] for scenario, packet in diagnostics.items()
             }
     context["omitted_details"] = [f"{experiment}/{name}" for experiment, name in details]
-    if reserve_memory:
+    if reserve_memory or fit_comparisons:
         # Use the same diagnostic packing policy in both paired arms.
         comparisons = {
             name: context.pop(name)
@@ -172,7 +173,8 @@ def _add_diagnostics(
             if context[name]
         }
         context["omitted_details"].extend(comparisons)
-        byte_limit = max(byte_limit - MEMORY_BYTES, _request_size(m1._context(fields)))
+        if reserve_memory:
+            byte_limit = max(byte_limit - MEMORY_BYTES, _request_size(m1._context(fields)))
         for name, comparison in comparisons.items():
             context[name] = comparison
             context["omitted_details"].remove(name)

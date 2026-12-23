@@ -24,7 +24,7 @@ from core.price_volume_agents import (
 from core.price_volume_research import IDENTITY_COLUMNS, PolicySpec, prepare_research_prefix
 
 
-def write_fixture(root: Path) -> None:
+def write_fixture(root: Path, *, chained_task: bool = False) -> None:
     root.mkdir()
     end = PANEL_RANGES["audit"][1]
     dates = pd.bdate_range("2020-01-02", end)
@@ -35,8 +35,19 @@ def write_fixture(root: Path) -> None:
             98 if period > 50 else 100
         )
         spy = 100 + 0.025 * index + 0.12 * (index % 280 if index % 280 <= 180 else 280 - index % 280)
+        aaa_volume = 3_000 if period == 40 else 1_000
+        if chained_task and index // 60 % 2:
+            # A lower-volume breakout temporarily reverses and then recovers.
+            # The early exit catches the reversal before the recovery.
+            aaa_prices = {
+                40: 104, 41: 106, 42: 106, 43: 106, 44: 106, 45: 106,
+                46: 103, 47: 80, 48: 108, 49: 108, 50: 108, 51: 108,
+                52: 108, 53: 108, 54: 108, 55: 108, 56: 108, 57: 100, 58: 108,
+            }
+            aaa = aaa_prices.get(period, 100)
+            aaa_volume = 1_650 if period == 40 else 1_000
         for ticker, price, volume in (
-            ("AAA", aaa, 3_000 if period == 40 else 1_000),
+            ("AAA", aaa, aaa_volume),
             ("SPY", spy, 1_000),
         ):
             rows.append((day.date().isoformat(), ticker, price, price + 0.1, price - 0.1, price, volume))
