@@ -9,6 +9,9 @@ dependencies = [
     "openai==2.54.0",
 ]
 
+[project.optional-dependencies]
+gepa = ["gepa==0.1.4"]
+
 [tool.setuptools]
 py-modules = ["price_volume_research"]
 
