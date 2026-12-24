@@ -1,9 +1,10 @@
 {
-  "state": "registered",
-  "recorded_at": "2026-12-24T03:56:49.124284+00:00",
-  "window_start": "2026-12-24",
-  "window_end": "2027-01-25",
   "context_sha256": "cf57f9190aeae4f8d1dc822e7aa53b0af686e6b058f3b74f37f56303c0b7bd0e",
+  "first_call_cost_usd": "0.0025345",
+  "observations": 1,
+  "recorded_at": "2026-12-24T18:43:53.702385+00:00",
   "registered_at": "2026-12-24T03:56:17.408061+00:00",
-  "first_call_cost_usd": "0.0025345"
+  "state": "awaiting_observations",
+  "window_end": "2027-01-25",
+  "window_start": "2026-12-24"
 }
