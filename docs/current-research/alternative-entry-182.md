@@ -29,7 +29,7 @@ Slot 2 cites slot 1's rejected forecast and tests whether higher volume confirma
 
 One two-slot seeded reference (`episode --alternative-entry --mode multi-step --seed 182`) sampled volume and lookback edits. It earned zero eligible M1 gain and did not try EMA.
 
-The journal is `episode/events.sqlite3` inside each output directory. Slot 1's base-cost receipt is the `policy_evaluated` event `experiment:1:base`. Its serialized policy includes `"entry_rule":"ema_cross"`, and the experiment's `receipt_links.candidate.base.result_sha256` binds the raw receipt. The stricter follow-up was useful on this fixture. Autonomous model behavior and performance on fresh markets remain untested.
+The journal is `episode/events.sqlite3` inside each output directory. Slot 1's base-cost receipt is the `policy_evaluated` event `experiment:1:base`. Its serialized policy includes `"entry_rule":"ema_cross"`, and the experiment's `receipt_links.candidate.base.result_sha256` binds the raw receipt.
 
 Compared with main at `8e3bc6b`, all 180 raw receipt digests matched for the original 90 policies under both cost scenarios on the unmodified #179 fixture. The P0 and A0 hashes and both evaluation profile pins matched. Historical journals and evidence files were untouched. Resuming old journals that pin source hashes uses their original revision.
 
@@ -64,4 +64,22 @@ Review the plan's route, data and source hashes, experiment contract and reserva
 
 Review each settled proposal against the actual parent, diff and receipt. The capability is exercised if the model voluntarily measures an EMA candidate and then submits a fresh comparable experiment that correctly uses the earlier result. Record successful baseline-only follow-ups, whether a measured parent was selected, declines to use EMA, invalid or incomplete calls, and semantic attribution errors. A positive score is unnecessary. If the worker never chooses EMA, record it as unexercised.
 
-After this smoke decision, the smallest step toward fresh-market adaptation is one separately scoped read-only follow-up on a newly frozen point-in-time observation window using the existing shadow workflow and P0 comparison.
+## Completed real-model smoke
+
+Frozen A0 completed the approved pair at implementation commit `61e1a2b`, using the synthetic development prefix and pinned OpenRouter route above. Four calls settled for **$0.017993** against the **$1.542** cap. All four proposals were valid and comparable. The journals recorded 12 scenario backtests, including four for P0.
+
+| Arm | First experiment | Receipt-informed follow-up | Best eligible M1 gain |
+| --- | --- | --- | ---: |
+| Fixed P0 | A0 chose the EMA crossover. It closed six trades per scenario versus three for P0, all at a loss. CAGR fell by 3.6850 pp at base cost and 3.7574 pp at stress cost. | A0 cited the rejected forecast and tested a 60-session breakout against P0. It produced zero trades and failed the activity guard. | 0 pp |
+| Multi-step | A0 tested a 60-session breakout and recorded zero trades. | A0 cited the inactivity result and lowered P0's volume multiplier from 1.5 to 1.0. It added two trades per scenario and failed the drawdown guard. | 0 pp |
+
+The journal rebuild verified both reports, request digests, parent and candidate identities, feedback links and raw receipt hashes. The fixed-P0 arm demonstrated voluntary EMA selection and a fresh experiment grounded in the resulting receipts. The multi-step arm used P0 for both proposals. The 60-session edit lengthens both the price and volume-reference windows. The run leaves real-model refinement of a measured EMA parent and performance on fresh markets untested. [Issue #182 smoke update](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/182#issuecomment-8015770866)
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Approved plan | `0c39fa8b7bf1443053b52a97500bc37eca05dd0cde071b43f6db0a85d535fca6` |
+| Paired report | `4dce631a41d0db392ba76272dba8c9304e35bed4091ab25babaf6215393f237f` |
+
+The completed run wrote `.artifacts/issue-182-smoke/comparison.json` and one `events.sqlite3` journal per mode under the same directory.
+
+The next step is one separately scoped read-only follow-up on a newly frozen point-in-time observation window using the existing shadow workflow and a predeclared P0 comparison.
