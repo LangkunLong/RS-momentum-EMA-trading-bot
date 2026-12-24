@@ -1,0 +1,14 @@
+{
+  "endpoint": "kt/mxfp4",
+  "input_tokens_per_call": 1048576,
+  "input_usd_per_million": "0.3495",
+  "model": "moonshotai/kimi-k3.1-pro",
+  "model_snapshot": "moonshotai/kimi-k3.1-pro-20261023",
+  "output_tokens_per_call": 2048,
+  "output_usd_per_million": "9.00",
+  "provider": "openrouter",
+  "seconds_per_call": 90,
+  "total_tokens": 1050624,
+  "total_usd": "0.385",
+  "total_worker_seconds": 90
+}
