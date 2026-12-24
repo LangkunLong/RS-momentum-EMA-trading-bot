@@ -30,13 +30,13 @@ The system has two nested research loops and a separately controlled application
 
 ```mermaid
 flowchart TB
-    DATA["Market data<br/>Historical development testbed / new point-in-time observations"]
+    DATA["Market data<br/>Historical testbed / prospective observations #189"]
     P0["Incumbent strategy<br/>P0 initially"]
 
     subgraph INNER["INNER LOOP — strategy research · M1 (#168) and bounded episodes (#179)"]
         R["Research agent<br/>A0 or revised instructions + notes<br/>Model via OpenRouter"]
         H["Hypothesis + controlled strategy change"]
-        T["Validated candidate strategy<br/>M1; one incremental extension #182"]
+        T["Validated candidate strategy<br/>Breakout; opt-in EMA development #182"]
         B["Deterministic backtest engine<br/>Returns, drawdown, trades, costs"]
         S["Strategy evaluation · #177 / #179<br/>Versioned objective profile; M1 initially"]
         J["Experiment journal + diagnostics · #171<br/>Receipts, predictions, outcomes, usage"]
@@ -47,7 +47,7 @@ flowchart TB
         J --> C -->|evidence for next hypothesis| R
     end
 
-    subgraph OUTER["OUTER LOOP — researcher improvement"]
+    subgraph OUTER["OUTER LOOP — optional researcher improvement"]
         F["Researcher evaluation / fitness · #178<br/>Score a research episode + resources"]
         O["Researcher optimization · #172<br/>Custom M1 revision search vs GEPA"]
         A["Independent researcher acceptance<br/>Freeze accepted version or retain incumbent"]
@@ -108,27 +108,27 @@ The deterministic measurement engine, underlying data, active objective/fitness 
 | [#178: Researcher evaluation and fitness](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/178) | **Closed — [research completed](docs/current-research/researcher-evaluation.md)**; four paired A0 replications tied. Episode measurement integrated in #179 |
 | [#179: Integrated inner-loop researcher](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/179) | **Closed — Stage 1 complete.** Shared fixed-P0 and multi-step runner, versioned evaluation, deterministic replay and a completed A0 smoke test. Autonomous chaining remains unexercised |
 | [#172: Researcher optimization (GEPA vs M1)](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/172) | [Historical search and GEPA recovery completed](docs/current-research/recursive-researchers-172.md#historical-result-and-gepa-recovery). **Closed — integration and historical pilot completed.** Both optimizers retained A0; independent efficacy not demonstrated. Revisit only if justified. |
-| [#181: Phase 2 — incremental autonomous strategy discovery](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/181) | **Active.** [#182](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/182): one additional mechanism in the existing research loop; validate the next small capability rather than build a general strategy framework. |
+| [#181 / #182: Incremental strategy discovery](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/182) | **Closed — completed.** Opt-in EMA entry added to the development runner. A0 voluntarily investigated EMA and made a fresh receipt-informed follow-up; no positive eligible gain. [Results](docs/current-research/alternative-entry-182.md) |
 | Adaptive objective / risk–return policy research (#174) | Future separately scoped work: propose and independently qualify versioned objective policies on common evidence; preserve external deployment limits |
-| [#174: Forward-market research and continual adaptation](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/174) | [Bounded read-only shadow observation and simulation](docs/current-research/price-volume-shadow.md) implemented using frozen A0/P0; ongoing adaptation and independent promotion unproven |
+| [#189: Prospective research cycle](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/189) | **Active — next step.** Extend the existing [read-only shadow workflow](docs/current-research/price-volume-shadow.md) minimally for EMA, preregister one experiment and use the settled fresh-market receipts to formulate the next experiment. Ongoing adaptation/independent promotion unproven. |
 | Independently validated paper-trading integration | Planned; separately authorized |
 | Reusable autonomous systems optimization framework | Planned after end-to-end evidence; second non-trading test environment where justified |
 
-## Phase 2 next step ([#181](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/181))
+## Next step: one prospective research cycle ([#189](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/189))
 
-**Start only [#182](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/182):** investigate and implement one additional entry/exit mechanism (e.g., RSI or EMA) using the existing runner, deterministic backtester and controls. Show a reproducible offline strategy-choice → backtest → receipt-linked feedback → follow-up loop, and review a tiny real-model feasibility plan. No broad architecture redesign or automatic inference authorization.
+**Only active task:** minimally extend the existing shadow workflow for opt-in EMA, validate it offline, prepare a separately approved prospective plan, and conduct one read-only experiment against P0 and a seeded control on newly arriving market observations. Use its settled receipts to formulate the next nonoverlapping experiment. Keep A0, current objective profile and original simulator economics frozen initially. No new indicators, full strategy DSL, more GEPA trials, memory redesign, paid inference or live/paper orders without separate review.
 
-Development episodes can opt into a close-over-EMA entry with `--alternative-entry`. [Offline demonstration, results and model feasibility plan](docs/current-research/alternative-entry-182.md)
+Phase 2 (#181/#182) is closed: all 180 original strategy/scenario receipts matched, the new development path was deterministic, and the approved four-call synthetic smoke demonstrated voluntary EMA selection and a measured follow-up ($0.017993). Both arms earned zero eligible gain; autonomous EMA-parent chaining and forward-market improvement remain unproven. [Reproduce the result](docs/current-research/alternative-entry-182.md). #183–#187 remain closed as deferred, not delivered; revisit only for a measured blocker.
 
-The previous Phase 2 proposals #183–#187 are closed as deferred/not planned, not delivered. Reopen the minimum relevant work only if a measured blocker or next authorized test justifies it. Once the slice is verified, decide the next smallest step toward fresh-market learning; do not require a general strategy DSL, feature catalog, new separate benchmark framework or additional optimization campaigns.
+**Design decision:** the research infrastructure is sufficient for an initial fresh-market test. Keep working components; prioritize the observe → hypothesize → measure → learn → repeat loop. Broaden strategies, optimize the researcher or qualify alternate objective policies only in response to evidence. Independent acceptance, unattended operations, paper deployment and framework extraction remain separate future decisions.
 
-**Phase 1 is closed as engineering and bounded experiment work.** Independent M1 receipt/audit custody review, memory efficiency and ambiguous-provider recovery, and independent researcher improvement are deferred evidence/operational gates in [#174](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/174), not completed scientific claims. Phase 2 uses existing available data and keeps A0 and the current objective profile fixed initially. Objective-policy adaptation, prospective strategy acceptance and paper/live operation remain separate. No paid inference authorized by the roadmap.
+**Phase 1 is closed as engineering and bounded experiment work.** Independent M1 receipt/audit custody review, memory efficiency and ambiguous-provider recovery, and independent researcher improvement are deferred evidence/operational gates in [#174](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/174), not completed scientific claims. The next prospective experiment uses an authorized existing feed and keeps A0 and the current objective profile fixed initially. Objective-policy adaptation, prospective strategy acceptance and paper/live operation remain separate. No paid inference authorized by the roadmap.
 
 ## Current implementation
 
 M1 is a working, bounded historical research loop: a deterministic price/volume evaluator, a single research controller, an approved OpenRouter model transport, and an append-only SQLite campaign journal. A real model-authored campaign demonstrated hypothesis generation, experimental evaluation, and feedback-informed refinement. The attempted revision of the research policy was rejected, so the original researcher (A0) remains the baseline. Sustained researcher self-improvement, live-market adaptation, and trading performance that generalizes have not yet been demonstrated.
 
-The forward workflow freezes the cohort, market feed, and prospective window. It uses M1's frozen A0 to propose one policy change and the deterministic evaluator to compare it with P0 and a seeded control. A follow-up can use receipt-linked diagnostics from the preceding settled trial. Research memory (#171) and researcher self-improvement (#172) remain separate workstreams. The deterministic cross-session memory adapter and multi-generation GEPA adapter are both merged; meaningful researcher improvement has not been established.
+The forward workflow freezes the cohort, market feed, and prospective window. As of #182, EMA support is development-only; #189 owns the minimal opt-in forward integration and new prospective experiment. It uses M1's frozen A0 to propose one policy change and the deterministic evaluator to compare it with P0 and a seeded control. A follow-up can use receipt-linked diagnostics from the preceding settled trial. Research memory (#171) and researcher self-improvement (#172) remain separate workstreams. The deterministic cross-session memory adapter and multi-generation GEPA adapter are both merged; meaningful researcher improvement has not been established.
 
 The [M1 closeout](docs/current-research/m1-closeout.md) records what the historical campaign established and its limits. Its frozen campaign source is [`70d4b1d8d362ecc8c1178373b34faf3795407492`](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/tree/70d4b1d8d362ecc8c1178373b34faf3795407492); the retrospective complete-bar ticker selection limits conclusions about performance or researcher improvement. See the [operating guide](docs/current-research/m1-operation.md) for the chronology, contracts, approvals, and evidence requirements. The [design](docs/current-research/price-volume-m1-spec.md) and [implementation plan](docs/current-research/price-volume-m1-implementation-plan.md) are historical documents and may describe superseded arrangements.
 
