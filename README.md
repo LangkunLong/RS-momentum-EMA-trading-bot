@@ -10,6 +10,10 @@ Historical data is our reproducible experimental testbed for validating the rese
 
 The trading bot is the first real-world application of a broader autonomous systems optimization initiative. We favor leveraging existing open-source tools, model-agnostic interfaces, and proven optimization techniques over duplicating existing frameworks. The [parent roadmap (#174)](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/174) is the source of truth for project objectives, milestones, and scope.
 
+## Working premise
+
+Build the smallest working autonomous loop: observe → hypothesize → experiment → measure → learn → improve → repeat on new evidence. The trading bot is the first application, not a mandate to build a general trading framework. Use existing infrastructure and suitable open-source tools, validate one incremental capability at a time, and extend only in response to observed blockers. Historical data is an engineering testbed; prioritize getting the full workflow operating on newly arriving market data.
+
 ## What adapts, and what remains trustworthy
 
 The system must ultimately be able to **discover and revise its own trading strategies, research methods, and risk–return decision policies** as new evidence arrives. The current price/volume grammar, P0 strategy, and M1 requirement of no worse drawdown than P0 are initial experimental controls, not permanent definitions of the best strategy.
@@ -32,8 +36,8 @@ flowchart TB
     subgraph INNER["INNER LOOP — strategy research · M1 (#168) and bounded episodes (#179)"]
         R["Research agent<br/>A0 or revised instructions + notes<br/>Model via OpenRouter"]
         H["Hypothesis + controlled strategy change"]
-        T["Strategy representation / validation<br/>M1 grammar; Phase 2 #183 planned"]
-        B["Deterministic backtest engine<br/>Returns, drawdown, trades, costs<br/>Phase 2 extensions #184 planned"]
+        T["Validated candidate strategy<br/>M1; one incremental extension #182"]
+        B["Deterministic backtest engine<br/>Returns, drawdown, trades, costs"]
         S["Strategy evaluation · #177 / #179<br/>Versioned objective profile; M1 initially"]
         J["Experiment journal + diagnostics · #171<br/>Receipts, predictions, outcomes, usage"]
         C["Persistent memory + context · #171<br/>Retrieve relevant evidence within budget"]
@@ -104,22 +108,17 @@ The deterministic measurement engine, underlying data, active objective/fitness 
 | [#178: Researcher evaluation and fitness](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/178) | **Closed — [research completed](docs/current-research/researcher-evaluation.md)**; four paired A0 replications tied. Episode measurement integrated in #179 |
 | [#179: Integrated inner-loop researcher](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/179) | **Closed — Stage 1 complete.** Shared fixed-P0 and multi-step runner, versioned evaluation, deterministic replay and a completed A0 smoke test. Autonomous chaining remains unexercised |
 | [#172: Researcher optimization (GEPA vs M1)](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/172) | [Historical search and GEPA recovery completed](docs/current-research/recursive-researchers-172.md#historical-result-and-gepa-recovery). **Closed — integration and historical pilot completed.** Both optimizers retained A0; independent efficacy not demonstrated. Revisit only if justified. |
-| [#181: Phase 2 — autonomous strategy discovery](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/181) | **Active.** Expand beyond the initial 90-policy grammar to verifiable strategy artifacts, causal execution and structural discovery. Start with #182 design; keep A0 and legacy evaluation as controls. |
+| [#181: Phase 2 — incremental autonomous strategy discovery](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/181) | **Active.** [#182](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/182): one additional mechanism in the existing research loop; validate the next small capability rather than build a general strategy framework. |
 | Adaptive objective / risk–return policy research (#174) | Future separately scoped work: propose and independently qualify versioned objective policies on common evidence; preserve external deployment limits |
 | [#174: Forward-market research and continual adaptation](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/174) | [Bounded read-only shadow observation and simulation](docs/current-research/price-volume-shadow.md) implemented using frozen A0/P0; ongoing adaptation and independent promotion unproven |
 | Independently validated paper-trading integration | Planned; separately authorized |
 | Reusable autonomous systems optimization framework | Planned after end-to-end evidence; second non-trading test environment where justified |
 
-## Phase 2 work plan ([#181](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/181))
+## Phase 2 next step ([#181](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/181))
 
-| Issue | Component | Dependency |
-| --- | --- | --- |
-| [#182](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/182) | Technical research, strategy representation and open-source build-vs-reuse decision | **Start here** |
-| [#183](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/183) | Typed strategy artifact, validation and structural edit API | #182 |
-| [#184](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/184) | Causal indicators and deterministic strategy execution | #182, #183 |
-| [#185](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/185) | Strategy/episode evaluation adapter, task qualification and conventional search baselines | plan after #182; execute after #183, #184 |
-| [#186](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/186) | Integrate autonomous structural proposals and evidence feedback into the common episode runner | #183, #184, #185 contracts |
-| [#187](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/187) | End-to-end offline acceptance and separately approved real-model feasibility | preceding deliverables |
+**Start only [#182](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/182):** investigate and implement one additional entry/exit mechanism (e.g., RSI or EMA) using the existing runner, deterministic backtester and controls. Show a reproducible offline strategy-choice → backtest → receipt-linked feedback → follow-up loop, and review a tiny real-model feasibility plan. No broad architecture redesign or automatic inference authorization.
+
+The previous Phase 2 proposals #183–#187 are closed as deferred/not planned, not delivered. Reopen the minimum relevant work only if a measured blocker or next authorized test justifies it. Once the slice is verified, decide the next smallest step toward fresh-market learning; do not require a general strategy DSL, feature catalog, new separate benchmark framework or additional optimization campaigns.
 
 **Phase 1 is closed as engineering and bounded experiment work.** Independent M1 receipt/audit custody review, memory efficiency and ambiguous-provider recovery, and independent researcher improvement are deferred evidence/operational gates in [#174](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/174), not completed scientific claims. Phase 2 uses existing available data and keeps A0 and the current objective profile fixed initially. Objective-policy adaptation, prospective strategy acceptance and paper/live operation remain separate. No paid inference authorized by the roadmap.
 
