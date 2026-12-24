@@ -124,20 +124,24 @@ def _open(output: Path) -> tuple[m1.CampaignJournal, dict[str, Any]]:
     return journal, identity | (registered[0]["payload"] if registered else {})
 
 
-def _search_control(incumbent: PolicySpec, candidate: PolicySpec, seed: int) -> dict[str, object]:
+def _search_control(
+    incumbent: PolicySpec, candidate: PolicySpec, seed: int, *, alternative_entry: bool,
+) -> dict[str, object]:
     fields = m1.policy_primitive(incumbent)
+    candidate_fields = m1.policy_primitive(candidate)
+    grammar = m1.ENTRY_GRAMMAR if alternative_entry else m1.STRATEGY_GRAMMAR
     options = [
         {**fields, key: value}
-        for key, values in m1.STRATEGY_GRAMMAR.items()
+        for key, values in grammar.items()
         for value in values
-        if value != fields[key] and {**fields, key: value} != m1.policy_primitive(candidate)
+        if value != getattr(incumbent, key) and {**fields, key: value} != candidate_fields
     ]
     return random.Random(seed).choice(options)
 
 
 def _proposal_context(
     history: list[dict[str, Any]], sessions: list[dict[str, str]], symbols: list[str], source: str,
-    prior: dict[str, Any] | None,
+    prior: dict[str, Any] | None, *, alternative_entry: bool,
 ) -> dict[str, Any]:
     incumbent = PolicySpec()
     spy = [next(bar["close"] for bar in item["bars"] if bar["ticker"] == "SPY") for item in history]
@@ -172,6 +176,10 @@ def _proposal_context(
             )
         },
     }
+    if alternative_entry:
+        fields["experiment_contract"] = m1.ENTRY_PROPOSAL_CONTRACT
+        fields["evaluation_packet"]["allowed_changes"] = m1.ENTRY_GRAMMAR
+        fields["evaluation_packet"]["entry_rule_guidance"] = m1.ENTRY_RULE_GUIDANCE
     if prior is not None:
         _add_prior_diagnostics(fields, prior)
     request = m1._context(fields)
@@ -229,6 +237,9 @@ def _prepare_identity(
     seed = plan.get("search_seed")
     if type(seed) is not int:
         raise ValueError("register an integer search seed")
+    alternative_entry = plan.get("alternative_entry", False)
+    if type(alternative_entry) is not bool:
+        raise ValueError("alternative_entry must be a JSON boolean")
     prior_result = None
     if previous is not None:
         prior_journal, prior = _open(previous)
@@ -237,11 +248,11 @@ def _prepare_identity(
             raise ValueError("a follow-up requires settled feedback from an earlier window")
         if prior["symbols"] != symbols or prior["source"] != source:
             raise ValueError("a follow-up must retain the previous trial's cohort and source")
-        if any(
-            _utc(event["payload"]["recorded_at"]) > prepared_at for event in prior_journal.read("shadow_observation")
-        ):
+        forward = [event["payload"] for event in prior_journal.read("shadow_observation")]
+        if any(_utc(item["recorded_at"]) > prepared_at for item in forward):
             raise ValueError("previous evidence was recorded after the follow-up preparation time")
         prior_result = events[0]["payload"]
+        _verify_settled_feedback(prior_journal, prior, forward, prior_result)
 
     return {
         "kind": "price_volume_shadow",
@@ -253,7 +264,7 @@ def _prepare_identity(
         "symbols": symbols,
         "sessions": sessions,
         "warmup": history,
-        "context": _proposal_context(history, sessions, symbols, source, prior_result),
+        "context": _proposal_context(history, sessions, symbols, source, prior_result, alternative_entry=alternative_entry),
         "prior_feedback": prior_result["feedback"] if prior_result is not None else None,
         "incumbent": m1.policy_primitive(PolicySpec()),
         "search_seed": seed,
@@ -273,7 +284,10 @@ def _registration(trial: dict[str, Any], proposal: object, registered_at: dateti
         "registered_at": registered_at.isoformat(),
         "proposal": proposal,
         "candidate": m1.policy_primitive(candidate),
-        "search": _search_control(incumbent, candidate, trial["search_seed"]),
+        "search": _search_control(
+            incumbent, candidate, trial["search_seed"],
+            alternative_entry=trial["context"].get("experiment_contract") == m1.ENTRY_PROPOSAL_CONTRACT,
+        ),
     }
 
 
@@ -402,6 +416,43 @@ def _evaluation_data(trial: dict[str, Any], forward: list[dict[str, Any]]) -> di
     }
 
 
+def _verify_settled_feedback(
+    journal: m1.CampaignJournal, trial: dict[str, Any],
+    forward: list[dict[str, Any]], payload: dict[str, Any],
+) -> None:
+    """Check that saved evidence still points to the six receipts from this window."""
+    feedback = payload["feedback"]
+    data = _evaluation_data(trial, forward)
+    window = [session["date"] for session in trial["sessions"]]
+    evidence_fields = {key: value for key, value in feedback.items() if key != "evidence_id"}
+    if (
+        [item["date"] for item in forward] != window
+        or feedback["window"] != [window[0], window[-1]]
+        or feedback["trial_sha256"] != data["input_hashes"]["trial"]
+        or feedback["observation_sha256"] != data["input_hashes"]["forward_observations"]
+        or feedback["evidence_id"] != f"shadow:{m1.content_hash(evidence_fields)}"
+        or feedback["candidate"] != trial["candidate"]
+        or feedback["candidate_sha256"] != m1.policy_hash(PolicySpec(**trial["candidate"]))
+    ):
+        raise m1.CampaignBlocked("settled shadow feedback does not match its trial or observations")
+    for arm in ("incumbent", "candidate", "search"):
+        for scenario in ("base", "stress"):
+            event_id = f"{arm}:{scenario}"
+            rows = journal.find("policy_evaluated", "event_id", event_id)
+            if len(rows) != 1:
+                raise m1.CampaignBlocked(f"expected one saved shadow receipt for {event_id}")
+            receipt = rows[0]["payload"]["result"]
+            if (
+                receipt["input_hashes"] != data["input_hashes"]
+                or receipt["policy"] != trial[arm]
+                or receipt["scenario"]["scenario_id"] != scenario
+                or [receipt["start"], receipt["end"]] != feedback["window"]
+                or m1.content_hash(receipt) != feedback["receipts"][arm][scenario]
+                or project_receipt(receipt, receipt_id=event_id, data=data) != payload["diagnostics"][arm][scenario]
+            ):
+                raise m1.CampaignBlocked(f"settled shadow receipt or diagnostics changed for {event_id}")
+
+
 def settle_trial(output: Path) -> dict[str, Any]:
     """Evaluate the three frozen policies on the sealed forward observations."""
     with m1.campaign_lock(output):
@@ -413,15 +464,18 @@ def settle_trial(output: Path) -> dict[str, Any]:
         forward = [event["payload"] for event in journal.read("shadow_observation")]
         if [item["date"] for item in forward] != [item["date"] for item in trial["sessions"]]:
             raise ValueError("the full forward window has not been recorded")
-        if journal.read("shadow_feedback"):
+        settled = journal.read("shadow_feedback")
+        if settled:
+            _verify_settled_feedback(journal, trial, forward, settled[0]["payload"])
             return shadow_report(output)
         data = _evaluation_data(trial, forward)
+        scope = m1.content_hash(data["input_hashes"])
         receipts = {}
         diagnostics = {}
         for arm in ("incumbent", "candidate", "search"):
             receipts[arm] = m1._policy_receipts(
                 journal, data=data, policy=PolicySpec(**trial[arm]),
-                start=forward[0]["date"], end=forward[-1]["date"], receipt_prefix=arm,
+                start=forward[0]["date"], end=forward[-1]["date"], receipt_prefix=arm, receipt_scope_sha256=scope,
             )
             diagnostics[arm] = {
                 scenario: project_receipt(receipt, receipt_id=f"{arm}:{scenario}", data=data)

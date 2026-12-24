@@ -283,13 +283,7 @@ def _request(identity, slot, data, baseline, records, evaluations):
     if fields["experiment_contract"] == m1.ENTRY_CONTRACT:
         packet = fields["evaluation_packet"]
         packet["allowed_changes"] = identity["grammar"]
-        packet["entry_rule_guidance"] = (
-            "Policy settings without entry_rule use breakout: close above the prior window high. "
-            "ema_cross replaces that condition with a close crossing from at or below its EMA to above it. "
-            "The EMA span is breakout_sessions, seeded from the oldest of 200 eligible closes. "
-            "Both rules use breakout_sessions for the prior-volume window and keep the same volume gate, "
-            "market regime, ranking, exit and next-open execution. Changing only entry_rule isolates the mechanism."
-        )
+        packet["entry_rule_guidance"] = m1.ENTRY_RULE_GUIDANCE
     byte_limit = identity.get("request_byte_limit", m1.MAX_REQUEST_BYTES)
     diagnostic_previous = None
     if previous and previous["status"] == "valid" and all(

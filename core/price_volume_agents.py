@@ -84,7 +84,15 @@ STRATEGY_GRAMMAR = {
     "exit_sessions": (5, 10, 20),
 }
 ENTRY_GRAMMAR = {**STRATEGY_GRAMMAR, "entry_rule": ("breakout", "ema_cross")}
+ENTRY_PROPOSAL_CONTRACT = "price-volume-entry/v1"
 ENTRY_CONTRACT = "grounded-price-volume-entry/v1"
+ENTRY_RULE_GUIDANCE = (
+    "Policy settings without entry_rule use breakout: close above the prior window high. "
+    "ema_cross replaces that condition with a close crossing from at or below its EMA to above it. "
+    "The EMA span is breakout_sessions, seeded from the oldest of 200 eligible closes. "
+    "Both rules use breakout_sessions for the prior-volume window and keep the same volume gate, "
+    "market regime, ranking, exit and next-open execution. Changing only entry_rule isolates the mechanism."
+)
 HYPOTHESIS_METRICS = {
     "cagr": ("candidate_cagr", "reference_cagr"),
     "max_drawdown": ("candidate_max_drawdown", "reference_max_drawdown"),
@@ -153,12 +161,16 @@ _attribution = EPISODE_ATTRIBUTION_SCHEMA["properties"]["grounding"]
 _attribution["required"].append("prior_metric_source_evidence_id")
 _attribution["properties"]["prior_metric_source_evidence_id"] = {"type": ["string", "null"]}
 
-EPISODE_ENTRY_SCHEMA = deepcopy(EPISODE_ATTRIBUTION_SCHEMA)
-_entry_properties = EPISODE_ENTRY_SCHEMA["properties"]
-_entry_properties["changes"]["anyOf"].append({
+_entry_change_schema = {
     "type": "object", "additionalProperties": False, "required": ["entry_rule"],
     "properties": {"entry_rule": {"type": "string", "enum": ENTRY_GRAMMAR["entry_rule"]}},
-})
+}
+ENTRY_PROPOSAL_SCHEMA = deepcopy(PROPOSAL_SCHEMA)
+ENTRY_PROPOSAL_SCHEMA["properties"]["changes"]["anyOf"].append(_entry_change_schema)
+
+EPISODE_ENTRY_SCHEMA = deepcopy(EPISODE_ATTRIBUTION_SCHEMA)
+_entry_properties = EPISODE_ENTRY_SCHEMA["properties"]
+_entry_properties["changes"]["anyOf"].append(_entry_change_schema)
 _entry_properties["grounding"]["properties"]["prior_tested_field"]["enum"].append("entry_rule")
 
 REVISION_SCHEMA: dict[str, Any] = {
@@ -243,7 +255,8 @@ def validate_strategy_proposal(
         raise InvalidWorkerOutput("proposal must change exactly one strategy field")
     key, changed_value = next(iter(changes.items()))
     current = policy_primitive(parent)
-    grammar = ENTRY_GRAMMAR if context.get("experiment_contract") == ENTRY_CONTRACT else STRATEGY_GRAMMAR
+    entry_contract = context.get("experiment_contract") in (ENTRY_CONTRACT, ENTRY_PROPOSAL_CONTRACT)
+    grammar = ENTRY_GRAMMAR if entry_contract else STRATEGY_GRAMMAR
     value_types = {str} if key == "entry_rule" else {int, float}
     if (
         key not in grammar
@@ -378,6 +391,8 @@ def _worker_schema_for_request(request: dict[str, Any]) -> dict[str, Any]:
         return REVISION_SCHEMA
     if request.get("experiment_contract") == ENTRY_CONTRACT:
         return EPISODE_ENTRY_SCHEMA
+    if request.get("experiment_contract") == ENTRY_PROPOSAL_CONTRACT:
+        return ENTRY_PROPOSAL_SCHEMA
     if request.get("experiment_contract") == "grounded-price-volume/v2":
         return EPISODE_ATTRIBUTION_SCHEMA
     if request.get("experiment_contract") == "grounded-price-volume/v1":

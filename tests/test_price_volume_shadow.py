@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -7,6 +8,7 @@ import pytest
 
 import core.price_volume_agents as m1
 import core.price_volume_shadow as shadow
+from core.price_volume_model import _openrouter_schema
 from core.price_volume_shadow import (
     prepare_trial,
     propose_trial,
@@ -228,6 +230,148 @@ def test_empty_activity_is_inconclusive(tmp_path, price_volume_market_factory):
     feedback = settle_trial(output)["feedback"]
     assert feedback["hypothesis_outcome"]["verdict"] == "inconclusive"
     assert feedback["hypothesis_outcome"]["reason"] == "insufficient_closed_trades"
+
+
+def test_opt_in_shadow_measures_ema_and_registers_a_receipt_informed_breakout(
+    tmp_path, price_volume_market_factory, monkeypatch,
+):
+    data = price_volume_market_factory(
+        tickers=("AAA",),
+        close_overrides={("AAA", 219): 21.0, ("AAA", 220): 22.0},
+        high_overrides={("AAA", 215): 23.0},
+        open_overrides={("AAA", 220): 30.0},
+        volume_overrides={("AAA", 219): 1_500.0},
+    )
+    warmup, plan = _inputs(data, 220, 240)
+    days = data["sessions"][220:240]
+    preopen = _at(warmup["observations"][-1]["date"])
+    plan["change"] = {"entry_rule": "ema_cross"}
+    plan["prediction"].update(
+        rationale="Test whether a close crossing its EMA with volume adds trades below the breakout high.",
+        metric="closed_trades", direction="increase", minimum_effect=1,
+    )
+    with pytest.raises(m1.InvalidWorkerOutput, match="allowed strategy grammar"):
+        register_trial(tmp_path / "legacy", plan=plan, warmup=warmup, now=preopen)
+    with pytest.raises(ValueError, match="JSON boolean"):
+        prepare_trial(tmp_path / "invalid", plan={**plan, "alternative_entry": "true"}, warmup=warmup, now=preopen)
+    plan["alternative_entry"] = True
+
+    def choose_ema(agent, request, *, runtime, worker_dir):
+        assert agent == m1.BASELINE_AGENT
+        assert request["experiment_contract"] == m1.ENTRY_PROPOSAL_CONTRACT
+        assert request["evaluation_packet"]["allowed_changes"]["entry_rule"] == ["breakout", "ema_cross"]
+        schema = _openrouter_schema(request)
+        assert "grounding" not in schema["properties"]
+        assert schema["properties"]["changes"]["anyOf"][-1]["properties"]["entry_rule"]["enum"] == (
+            "breakout", "ema_cross",
+        )
+        return _response(request, plan)
+
+    output, replicate = tmp_path / "first", tmp_path / "replicate"
+    for location in (output, replicate):
+        prepare_trial(location, plan=plan, warmup=warmup, now=preopen)
+        registered = propose_trial(location, worker=choose_ema, now=preopen)
+        assert registered["candidate"] == {**registered["incumbent"], "entry_rule": "ema_cross"}
+        assert registered["search"] != registered["candidate"]
+        for day in days:
+            record_observation(location, observation=_observation(data, day), now=_at(day))
+
+    evaluate = m1.evaluate_policy
+    attempted = []
+
+    def interrupt(data, policy, *, start, end, friction_scenario):
+        attempted.append((policy, friction_scenario.scenario_id))
+        if len(attempted) == 2:
+            raise KeyboardInterrupt
+        return evaluate(data, policy, start=start, end=end, friction_scenario=friction_scenario)
+
+    monkeypatch.setattr(m1, "evaluate_policy", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        settle_trial(output)
+    restored = tmp_path / "restored"
+    restored.mkdir()
+    with sqlite3.connect(output / "events.sqlite3") as original, sqlite3.connect(restored / "events.sqlite3") as copy:
+        original.backup(copy)
+        assert copy.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    assert shadow_report(restored) == shadow_report(output)
+    result = settle_trial(restored)
+    assert attempted.count((m1.PolicySpec(), "base")) == 1
+    assert settle_trial(restored) == result
+    assert len(attempted) == 7  # Six successful backtests and one interrupted attempt.
+
+    monkeypatch.setattr(m1, "evaluate_policy", evaluate)
+    assert m1.canonical_json_bytes(settle_trial(replicate)) == m1.canonical_json_bytes(result)
+    feedback = result["feedback"]
+    journal = m1.CampaignJournal(restored)
+    for event in journal.read("policy_evaluated"):
+        receipt = event["payload"]["result"]
+        arm, scenario = event["payload"]["event_id"].split(":")
+        assert feedback["receipts"][arm][scenario] == event["payload"]["result_sha256"] == m1.content_hash(receipt)
+        buys = [fill for fill in receipt["fills"] if fill["side"] == "BUY"]
+        if arm == "candidate":
+            assert len(buys) == 1
+            assert buys[0]["date"] == days[0]
+            assert buys[0]["reference_price"] == 30.0
+        if arm == "incumbent":
+            assert buys == []
+    assert feedback["hypothesis_outcome"]["reason"] == "insufficient_closed_trades"
+
+    next_warmup, next_plan = _inputs(data, 240, 260)
+    next_plan.update(
+        alternative_entry=True, search_seed=19, change={"breakout_sessions": 10},
+        evidence_ids=["warmup", feedback["evidence_id"]],
+    )
+    next_plan["prediction"].update(
+        prior_verdict="inconclusive",
+        rationale="The EMA opened one trade and P0 opened none. Test a shorter breakout to increase P0 activity.",
+    )
+    after = _at(days[-1])
+    with pytest.raises(ValueError, match="different candidate"):
+        register_trial(
+            tmp_path / "repeat", plan={**next_plan, "change": plan["change"]},
+            warmup=next_warmup, previous=restored, now=after,
+        )
+    next_trial = tmp_path / "next"
+    prepare_trial(next_trial, plan=next_plan, warmup=next_warmup, previous=restored, now=after)
+
+    def choose_breakout(agent, request, *, runtime, worker_dir):
+        assert request["sequential_feedback"]["candidate"] == result["candidate"]
+        assert request["panel_start"] > feedback["window"][-1]
+        assert request["diagnostics"]["policy_diagnostics"]["candidate"]["base"]["receipt_sha256"] == (
+            feedback["receipts"]["candidate"]["base"]
+        )
+        return _response(request, next_plan)
+
+    next_result = propose_trial(next_trial, worker=choose_breakout, now=after)
+    assert next_result["candidate"] == {**registered["incumbent"], "breakout_sessions": 10}
+    assert next_result["search"] == registered["candidate"]  # This seed draws the legal EMA neighbor.
+
+    with sqlite3.connect(restored / "events.sqlite3") as altered:
+        altered.execute("DROP TRIGGER events_no_update")
+        altered.execute(
+            "UPDATE events SET payload_json = json_set(payload_json, '$.result.status', 'incomplete') "
+            "WHERE event_type = 'policy_evaluated' AND json_extract(payload_json, '$.event_id') = 'candidate:base'"
+        )
+    with pytest.raises(m1.CampaignBlocked, match="receipt or diagnostics changed"):
+        prepare_trial(tmp_path / "bad-prior", plan=next_plan, warmup=next_warmup, previous=restored, now=after)
+
+
+def test_shadow_restart_never_repeats_an_unsettled_dispatch(tmp_path, price_volume_market_factory):
+    data = price_volume_market_factory()
+    warmup, plan = _inputs(data, 220, 222)
+    preopen = _at(data["sessions"][219])
+    prepare_trial(tmp_path, plan={**plan, "alternative_entry": True}, warmup=warmup, now=preopen)
+
+    def interrupted(agent, request, *, runtime, worker_dir):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        propose_trial(tmp_path, worker=interrupted, now=preopen)
+    with pytest.raises(m1.UncertainDispatch, match="never redispatch"):
+        propose_trial(tmp_path, worker=interrupted, now=preopen)
+    journal = m1.CampaignJournal(tmp_path)
+    assert len(journal.read("dispatch_intent")) == 1
+    assert journal.read("shadow_registered") == []
 
 
 def test_alpaca_collector_limits_read_to_registered_finalized_session():
