@@ -34,6 +34,7 @@ MAX_SLOTS = sum(len(values) - 1 for values in m1.STRATEGY_GRAMMAR.values())
 EPISODE_VERSION = "price-volume-episode/v1"
 EXPERIMENT_CONTRACT = "grounded-price-volume/v1"
 ATTRIBUTION_CONTRACT = "grounded-price-volume/v2"
+ATTRIBUTION_CONTRACTS = (ATTRIBUTION_CONTRACT, m1.ENTRY_CONTRACT)
 BASELINE = "p0"
 P0 = PolicySpec()
 P0_HASH = m1.policy_hash(P0)
@@ -49,8 +50,11 @@ class EpisodeSpec:
     slots: int = 3
     draw_id: str = "1"
     role: str = "development"
+    alternative_entry: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.alternative_entry) is not bool or (self.alternative_entry and self.role != "development"):
+            raise ValueError("alternative entry is available only in development episodes")
         development_start, development_end = m1.PANEL_RANGES["development"]
         if not all(isinstance(day, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) for day in (self.start, self.end)):
             raise ValueError("episode boundaries must be ISO dates")
@@ -264,7 +268,7 @@ def _request(identity, slot, data, baseline, records, evaluations):
         "tested_policy_hashes": list(evaluations), "evidence_ids": evidence,
         "sequential_feedback": _feedback(previous) if previous else None,
     }
-    if fields["experiment_contract"] == ATTRIBUTION_CONTRACT:
+    if fields["experiment_contract"] in ATTRIBUTION_CONTRACTS:
         fields["hypothesis_contract"]["rationale_max_characters"] = m1.HYPOTHESIS_RATIONALE_CHARACTERS
         fields["hypothesis_contract"]["minimum_effect"] = (
             "Specify a strictly positive minimum effect. Use fractional changes up to 1 for CAGR and drawdown, "
@@ -275,6 +279,16 @@ def _request(identity, slot, data, baseline, records, evaluations):
             "experiment ID whose outcomes you are interpreting. Its metrics belong to that experiment, even "
             "when you choose a different parent now. Name the evidence ID beside any quoted prior metric. "
             "Use null when there is no valid prior measurement."
+        )
+    if fields["experiment_contract"] == m1.ENTRY_CONTRACT:
+        packet = fields["evaluation_packet"]
+        packet["allowed_changes"] = identity["grammar"]
+        packet["entry_rule_guidance"] = (
+            "Policy settings without entry_rule use breakout: close above the prior window high. "
+            "ema_cross replaces that condition with a close crossing from at or below its EMA to above it. "
+            "The EMA span is breakout_sessions, seeded from the oldest of 200 eligible closes. "
+            "Both rules use breakout_sessions for the prior-volume window and keep the same volume gate, "
+            "market regime, ranking, exit and next-open execution. Changing only entry_rule isolates the mechanism."
         )
     byte_limit = identity.get("request_byte_limit", m1.MAX_REQUEST_BYTES)
     diagnostic_previous = None
@@ -322,7 +336,8 @@ def _grounding(raw, parent_hash, change, previous, *, attribution=False):
         expected = {change["field"]: change["to"]}
         supplied = declared["predicted_changes"]
         if not isinstance(supplied, dict) or set(supplied) != set(expected) or any(
-            type(supplied[key]) not in (int, float) or supplied[key] != expected[key] for key in expected
+            type(supplied[key]) not in ((str,) if key == "entry_rule" else (int, float))
+            or supplied[key] != expected[key] for key in expected
         ):
             flags.append("prediction_action_mismatch")
         if declared["prior_tested_field"] != prior_field:
@@ -364,11 +379,15 @@ def _resolve_intent(request, result, available, evaluations, previous):
     if candidate is None:
         return record
     field = next(iter(proposal["changes"]))
-    change = {"field": field, "from": m1.policy_primitive(parent)[field], "to": record["candidate_policy"][field]}
+    change = {
+        "field": field,
+        "from": m1.policy_primitive(parent).get(field, parent.entry_rule),
+        "to": record["candidate_policy"].get(field, candidate.entry_rule),
+    }
     record.update(
         proposed_change=change, prediction=proposal["prediction"], used_evidence_ids=proposal["evidence_ids"],
         declared_grounding=response.get("grounding"), grounding=_grounding(
-            response, parent_hash, change, previous, attribution=request["experiment_contract"] == ATTRIBUTION_CONTRACT,
+            response, parent_hash, change, previous, attribution=request["experiment_contract"] in ATTRIBUTION_CONTRACTS,
         ),
     )
     if candidate_hash in evaluations:
@@ -448,6 +467,9 @@ def run_episode(
         raise m1.CampaignBlocked("episode output must be separate from the repository root and input data")
     data, scope = _measurements(data_root, spec)
     source_hashes = _source_hashes()
+    if spec.alternative_entry and (researcher is not None or comparison_task is not None):
+        raise m1.CampaignBlocked("alternative-entry episodes use frozen A0")
+    entry_contract = m1.ENTRY_CONTRACT if spec.alternative_entry else None
     agent = m1.BASELINE_AGENT if researcher is None else researcher.agent
     artifact_sha256 = m1.agent_hash(agent)
     artifact_size = len(m1.canonical_json_bytes(agent))
@@ -455,8 +477,9 @@ def run_episode(
     if artifact_size > byte_budget:
         raise m1.CampaignBlocked("researcher artifact exceeds its registered request allowance")
     if worker is invoke_openrouter:
-        if scope["data"]["synthetic"] or not approval or not approval.get("model_snapshot") or not approved_plan:
-            raise m1.CampaignBlocked("OpenRouter requires an approved plan and a dated model on historical data")
+        if (scope["data"]["synthetic"] and not spec.alternative_entry
+                or not approval or not approval.get("model_snapshot") or not approved_plan):
+            raise m1.CampaignBlocked("OpenRouter requires an approved plan, a dated model and eligible development data")
         if comparison_task is not None:
             task = approved_plan["tasks"].get(comparison_task)
             if (
@@ -476,6 +499,7 @@ def run_episode(
             or approved_plan["slots_per_mode"] != spec.slots or approved_plan["draw_id"] != spec.draw_id
             or approved_plan["model_approval"] != approval or approved_plan["strategy_profile"] != strategy_profile.pin()
             or approved_plan["researcher_profile"] != researcher_profile.pin()
+            or approved_plan.get("experiment_contract") != entry_contract
             or output != Path(approved_plan["output"]) / spec.mode or researcher is not None
         ):
             raise m1.CampaignBlocked("episode no longer matches its approved paired plan")
@@ -489,13 +513,17 @@ def run_episode(
     def dispatch_worker(agent, request, **kwargs):
         return worker(deepcopy(agent), deepcopy(request), **kwargs)
 
+    spec_settings = asdict(spec)
+    del spec_settings["alternative_entry"]  # The experiment contract pins the opt-in.
     identity = {
-        "kind": EPISODE_VERSION, "spec": asdict(spec), "measurement_scope": scope,
+        "kind": EPISODE_VERSION, "spec": spec_settings, "measurement_scope": scope,
         "strategy_profile": strategy_profile.pin(), "researcher_profile": researcher_profile.pin(),
         "source_hashes": source_hashes, "a0_sha256": m1.agent_hash(m1.BASELINE_AGENT),
         "memory": "off", "diagnostic_version": DIAGNOSTIC_VERSION, "grammar": m1.STRATEGY_GRAMMAR,
         "runtime": m1._runtime_identity(runtime), "researcher_id": researcher_id,
     }
+    if entry_contract:
+        identity.update(experiment_contract=entry_contract, grammar=m1.ENTRY_GRAMMAR)
     if researcher is not None:
         identity.update(
             researcher_artifact=agent, researcher_artifact_sha256=artifact_sha256,
@@ -669,7 +697,7 @@ def worker_response(request, parent_hash, changes, rationale, *, direction="incr
             },
         },
     }
-    if request["experiment_contract"] == ATTRIBUTION_CONTRACT:
+    if request["experiment_contract"] in ATTRIBUTION_CONTRACTS:
         response["response"]["grounding"]["prior_metric_source_evidence_id"] = (
             previous["evidence_id"] if previous and previous["status"] == "valid" else None
         )
@@ -686,10 +714,8 @@ def seeded_worker(seed: int):
             if parent["policy_hash"] not in allowed:
                 continue
             settings = parent["settings"]
-            for field, values in m1.STRATEGY_GRAMMAR.items():
+            for field, values in request["evaluation_packet"]["allowed_changes"].items():
                 for value in values:
-                    if value == settings[field]:
-                        continue
                     policy = PolicySpec(**(settings | {field: value}))
                     key = m1.policy_hash(policy)
                     if key not in tried:
@@ -708,7 +734,7 @@ def plan_openrouter_pair(output: Path, data_root: Path, spec: EpisodeSpec, appro
     if output == ROOT or output.is_relative_to(data_root) or data_root.is_relative_to(output):
         raise m1.CampaignBlocked("smoke output must be separate from the repository root and input data")
     _, scope = _measurements(data_root, spec)
-    if scope["data"]["synthetic"]:
+    if scope["data"]["synthetic"] and not spec.alternative_entry:
         raise m1.CampaignBlocked("the model feasibility test requires a historical development prefix")
     dispatches = 2 * spec.slots
     reservation = budget_reservation(approval, dispatches - 1)
@@ -723,6 +749,8 @@ def plan_openrouter_pair(output: Path, data_root: Path, spec: EpisodeSpec, appro
         "dispatch_limit": dispatches, "reservation_per_call": reservation,
         "max_inference_usd": str(dispatches * Decimal(reservation["cost_upper_bound_usd"])),
     }
+    if spec.alternative_entry:
+        plan["experiment_contract"] = m1.ENTRY_CONTRACT
     return {**plan, "plan_sha256": m1.content_hash(plan)}
 
 
@@ -735,7 +763,7 @@ def run_openrouter_pair(
     reports = {}
     with m1.campaign_lock(output):
         for mode in plan["mode_order"]:
-            arm = EpisodeSpec(spec.start, spec.end, mode, spec.slots, spec.draw_id)
+            arm = EpisodeSpec(spec.start, spec.end, mode, spec.slots, spec.draw_id, alternative_entry=spec.alternative_entry)
             reports[mode] = run_episode(
                 output / mode, data_root=data_root, spec=arm, worker=invoke_openrouter, approval=approval,
                 researcher_id=f"approved-openrouter:{approved_plan_sha256}", approved_plan=plan,

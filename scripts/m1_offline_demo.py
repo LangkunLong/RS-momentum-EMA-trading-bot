@@ -24,7 +24,7 @@ from core.price_volume_agents import (
 from core.price_volume_research import IDENTITY_COLUMNS, PolicySpec, prepare_research_prefix
 
 
-def write_fixture(root: Path, *, chained_task: bool = False) -> None:
+def write_fixture(root: Path, *, chained_task: bool = False, ema_task: bool = False) -> None:
     root.mkdir()
     end = PANEL_RANGES["audit"][1]
     dates = pd.bdate_range("2020-01-02", end)
@@ -46,6 +46,12 @@ def write_fixture(root: Path, *, chained_task: bool = False) -> None:
             }
             aaa = aaa_prices.get(period, 100)
             aaa_volume = 1_650 if period == 40 else 1_000
+        if ema_task and index // 60 % 2:
+            # Put a higher close in the breakout lookback without enough volume to enter.
+            if period == 25:
+                aaa = 120
+            if period == 40:
+                aaa_volume = 1_650
         for ticker, price, volume in (
             ("AAA", aaa, aaa_volume),
             ("SPY", spy, 1_000),

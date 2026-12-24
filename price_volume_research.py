@@ -95,6 +95,7 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--end", required=True)
         command.add_argument("--slots", type=int, default=3)
         command.add_argument("--draw-id", default="1")
+        command.add_argument("--alternative-entry", action="store_true", help="offer the EMA entry rule in this episode")
     for command in (episode_plan_parser, episode_smoke_parser):
         command.add_argument("--approval", required=True, type=Path)
     episode_report_parser = subparsers.add_parser("episode-report", help="rebuild one episode report from the journal")
@@ -111,7 +112,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             _json_line(report)
             return 0 if report["status"] == "complete" else 2
         if args.command in ("episode", "episode-plan", "episode-smoke"):
-            slots = EpisodeSpec(args.start, args.end, getattr(args, "mode", MODES[0]), args.slots, args.draw_id)
+            slots = EpisodeSpec(args.start, args.end, getattr(args, "mode", MODES[0]), args.slots, args.draw_id,
+                                alternative_entry=args.alternative_entry)
             if args.command == "episode":
                 report = run_episode(
                     args.output, data_root=args.data_root, spec=slots, worker=seeded_worker(args.seed),

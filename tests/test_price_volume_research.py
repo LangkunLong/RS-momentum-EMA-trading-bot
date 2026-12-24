@@ -143,6 +143,32 @@ def test_signal_uses_prior_bars_and_fills_at_the_next_open(price_volume_market_f
     assert not [fill for fill in result["fills"] if fill["side"] == "SELL"]
 
 
+def test_ema_cross_below_recent_high_buys_at_next_open(price_volume_market_factory):
+    def simulate(policy, *, later_close=20., signal_volume=1_500., missing_bars=None):
+        data = price_volume_market_factory(
+            sessions=205, tickers=("AAA",),
+            close_overrides={("AAA", 199): 21., ("AAA", 200): later_close},
+            high_overrides={("AAA", 190): 23.},
+            open_overrides={("AAA", 200): 30.},
+            volume_overrides={("AAA", 199): signal_volume, ("AAA", 200): 4_000.},
+            missing_bars=missing_bars,
+        )
+        result = evaluate_policy(data, policy, start=data["sessions"][200], end=data["sessions"][202])
+        assert result["status"] == "complete"
+        return [fill for fill in result["fills"] if fill["side"] == "BUY"]
+
+    ema = PolicySpec(entry_rule="ema_cross")
+    buys = simulate(ema)
+    assert len(buys) == 1
+    assert buys[0]["date"] == "2020-10-08"
+    assert buys[0]["reference_price"] == 30.
+    assert buys[0]["execution_price"] == pytest.approx(30.03)
+    assert simulate(ema, later_close=22.) == buys
+    assert not simulate(PolicySpec(), later_close=22.)
+    assert not simulate(ema, later_close=22., signal_volume=1_000.)  # Still above the EMA on day 200.
+    assert not simulate(ema, missing_bars={("AAA", 0)})  # The crossing lacks the full causal warmup.
+
+
 def test_zero_volume_resets_the_full_200_session_eligibility_window(price_volume_market_factory):
     data = price_volume_market_factory(
         sessions=330,
