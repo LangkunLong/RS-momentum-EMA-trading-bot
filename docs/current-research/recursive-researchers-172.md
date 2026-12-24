@@ -146,4 +146,16 @@ python -m scripts.researcher_comparison gepa-recovery-run \
   --approved-plan-sha256 "$approved_recovery_digest"
 ```
 
-The archived incumbent used the earlier prompt contract and evidence allocation. The recovery measures whether the saved candidates can advance on those retrospective tasks under the repaired request constraints. A completed recovery may seed a separately approved independent plan with eligible data. GEPA adoption remains inconclusive until independent evaluation.
+### Completed recovery
+
+Both saved GEPA rewrites completed all four historical tasks. The recovery settled 40 new KT calls, ran 90 scenario backtests, and cost $0.1894423. All 20 selection proposals were valid and both rewrites met the selection token gate. The two invalid development proposals exceeded the rationale limit. Both rewrites fell below A0 on mean development and selection fitness, so the runner retained A0. [Recovery report and receipt identifiers](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/172#issuecomment-8014312722)
+
+| Researcher | Mean development reference fitness | Mean selection reference fitness | Mean best eligible M1 gain on selection |
+| --- | ---: | ---: | ---: |
+| A0 | 0.766 | 0.669 | +10.001 percentage points |
+| GEPA rewrite 1 | 0.690 | 0.190 | +0.110 percentage points |
+| GEPA rewrite 2 | 0.650 | 0.415 | +5.917 percentage points |
+
+The approved recovery plan digest is `106462dcc732f833b0730498c03f8b6e5899452cf3a828e3aba8ffda098191d4`. The journal-derived report SHA-256 is `aed73ecbdcc997d02f5e4cf9e1a205309833d0f4e6c258a63d57e41dd050d07e`.
+
+The result settles the advancement decision for these two rewrites on the registered 2021–2022 tasks. Each researcher had one draw per task, and the archived incumbent used the earlier prompt contract and evidence allocation. Keep A0 in service and prioritize qualification of the strategy search space and evaluation design. Independent point-in-time tasks and repeated matched A0 draws are needed before reconsidering GEPA adoption.
