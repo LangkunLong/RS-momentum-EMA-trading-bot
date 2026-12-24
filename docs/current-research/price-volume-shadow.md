@@ -139,6 +139,20 @@ On restart, use the latest verified copy and pinned source, restore `events.sqli
 
 Keep a separate durable note before each invocation of `propose`, including the trial ID, context digest and UTC time. If the latest snapshot predates a possible dispatch or the journal shows an unsettled intent, pause and reconcile the provider usage before any further dispatch. A verified, metered response can be replayed on the same journal before the opening cutoff. For an ambiguous dispatch, unknown usage, a lost journal, or an expired window, retain the evidence and seek a new decision. This prevents a restore from silently dropping a charged call.
 
+### Run the December 24 trial follow-up from main
+
+The follow-up runner uses the December 24 trial's pinned research source and writes the new checkpoint to the public `issue-189-journal` branch. Use it after all 20 timely sessions have settled and before the January 26 window opens.
+
+```sh
+git worktree add --detach ../issue-189-frozen-source 4931c565ed57f81b6ab6466fd0906eaffb34a738
+git clone --single-branch --branch issue-189-journal \
+  https://github.com/LangkunLong/RS-momentum-EMA-trading-bot.git ../issue-189-journal
+python -m scripts.issue_189_followup \
+  --source-checkout ../issue-189-frozen-source --journal-checkout ../issue-189-journal
+```
+
+The runner verifies the settled receipts and the shared $0.77 cap, pushes a dispatch reservation, and archives the single approved follow-up call. If a reservation already exists, use its journal to review the outcome.
+
 ### Offline checks
 
 Install the existing CI test dependencies with `python -m pip install -r requirements-lock.txt '.[gepa]'`.
