@@ -83,6 +83,8 @@ STRATEGY_GRAMMAR = {
     "volume_multiplier": (1, 1.25, 1.5, 1.75, 2),
     "exit_sessions": (5, 10, 20),
 }
+ENTRY_GRAMMAR = {**STRATEGY_GRAMMAR, "entry_rule": ("breakout", "ema_cross")}
+ENTRY_CONTRACT = "grounded-price-volume-entry/v1"
 HYPOTHESIS_METRICS = {
     "cagr": ("candidate_cagr", "reference_cagr"),
     "max_drawdown": ("candidate_max_drawdown", "reference_max_drawdown"),
@@ -151,6 +153,14 @@ _attribution = EPISODE_ATTRIBUTION_SCHEMA["properties"]["grounding"]
 _attribution["required"].append("prior_metric_source_evidence_id")
 _attribution["properties"]["prior_metric_source_evidence_id"] = {"type": ["string", "null"]}
 
+EPISODE_ENTRY_SCHEMA = deepcopy(EPISODE_ATTRIBUTION_SCHEMA)
+_entry_properties = EPISODE_ENTRY_SCHEMA["properties"]
+_entry_properties["changes"]["anyOf"].append({
+    "type": "object", "additionalProperties": False, "required": ["entry_rule"],
+    "properties": {"entry_rule": {"type": "string", "enum": ENTRY_GRAMMAR["entry_rule"]}},
+})
+_entry_properties["grounding"]["properties"]["prior_tested_field"]["enum"].append("entry_rule")
+
 REVISION_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -202,11 +212,7 @@ def file_hash(path: Path) -> str:
 
 
 def policy_primitive(policy: PolicySpec) -> dict[str, object]:
-    return {
-        "breakout_sessions": policy.breakout_sessions,
-        "volume_multiplier": float(policy.volume_multiplier),
-        "exit_sessions": policy.exit_sessions,
-    }
+    return policy.settings()
 
 
 def policy_hash(policy: PolicySpec) -> str:
@@ -237,13 +243,15 @@ def validate_strategy_proposal(
         raise InvalidWorkerOutput("proposal must change exactly one strategy field")
     key, changed_value = next(iter(changes.items()))
     current = policy_primitive(parent)
+    grammar = ENTRY_GRAMMAR if context.get("experiment_contract") == ENTRY_CONTRACT else STRATEGY_GRAMMAR
+    value_types = {str} if key == "entry_rule" else {int, float}
     if (
-        key not in STRATEGY_GRAMMAR
-        or type(changed_value) not in {int, float}
-        or changed_value not in STRATEGY_GRAMMAR[key]
+        key not in grammar
+        or type(changed_value) not in value_types
+        or changed_value not in grammar[key]
     ):
         raise InvalidWorkerOutput("proposal value is outside the allowed strategy grammar")
-    if changed_value == current[key]:
+    if changed_value == current.get(key, parent.entry_rule):
         raise InvalidWorkerOutput("proposal must change its selected policy field")
     evidence_ids = value["evidence_ids"]
     permitted_evidence = set(context.get("evidence_ids", ()))
@@ -368,6 +376,8 @@ def validate_agent_revision(
 def _worker_schema_for_request(request: dict[str, Any]) -> dict[str, Any]:
     if request.get("phase") == "self_revision":
         return REVISION_SCHEMA
+    if request.get("experiment_contract") == ENTRY_CONTRACT:
+        return EPISODE_ENTRY_SCHEMA
     if request.get("experiment_contract") == "grounded-price-volume/v2":
         return EPISODE_ATTRIBUTION_SCHEMA
     if request.get("experiment_contract") == "grounded-price-volume/v1":

@@ -7,6 +7,7 @@ import core.price_volume_episodes as episodes
 from core.price_volume_evaluation import EPISODE_DISCOVERY, M1_PAIRED, SCENARIOS
 from core.price_volume_model import _openrouter_schema
 from core.price_volume_research import PolicySpec
+from scripts.price_volume_entry_demo import demonstrate as demonstrate_entry, scripted_worker as entry_worker
 from scripts.price_volume_episode_demo import END, START, TARGET, demonstrate, prepare_fixture, scripted_worker
 
 
@@ -304,7 +305,10 @@ def test_paired_approval_is_matched_and_fails_before_transport(tmp_path, prefix,
     assert list(report["arms"]) == plan["mode_order"][:1]
 
 
-def test_paired_openrouter_smoke_uses_exact_route_and_resumes_without_network(tmp_path, prefix, monkeypatch):
+@pytest.mark.parametrize("alternative_entry", [False, True])
+def test_paired_openrouter_smoke_uses_exact_route_and_resumes_without_network(
+    tmp_path, prefix, monkeypatch, alternative_entry,
+):
     import json
 
     import httpx
@@ -318,10 +322,12 @@ def test_paired_openrouter_smoke_uses_exact_route_and_resumes_without_network(tm
         "input_usd_per_million": "0.35", "output_usd_per_million": "9.00", "total_usd": "2.313",
         "seconds_per_call": 90, "total_worker_seconds": 540,
     }
-    spec = episodes.EpisodeSpec(START, END, "fixed-p0")
-    data, scope = episodes._measurements(prefix, spec)
-    scope["data"]["synthetic"] = False
-    monkeypatch.setattr(episodes, "_measurements", lambda *_: (data, scope))
+    spec = episodes.EpisodeSpec(START, END, "fixed-p0", 2 if alternative_entry else 3,
+                                alternative_entry=alternative_entry)
+    if not alternative_entry:
+        data, scope = episodes._measurements(prefix, spec)
+        scope["data"]["synthetic"] = False
+        monkeypatch.setattr(episodes, "_measurements", lambda *_: (data, scope))
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     monkeypatch.delenv("OPENROUTER", raising=False)
     posts = []
@@ -345,7 +351,15 @@ def test_paired_openrouter_smoke_uses_exact_route_and_resumes_without_network(tm
         schema = payload["response_format"]["json_schema"]["schema"]
         assert "grounding" in schema["required"]
         assert schema["properties"]["parent_policy_hash"]["enum"] == packet["allowed_parent_policy_hashes"]
-        response = scripted_worker(body["agent"], packet, runtime={}, worker_dir=tmp_path)["response"]
+        if alternative_entry:
+            assert packet["experiment_contract"] == m1.ENTRY_CONTRACT
+            fields = schema["properties"]
+            grounding = fields["grounding"]["properties"]
+            assert fields["changes"]["anyOf"][-1]["properties"]["entry_rule"]["enum"] == ["breakout", "ema_cross"]
+            assert grounding["predicted_changes"] == fields["changes"]
+            assert "entry_rule" in grounding["prior_tested_field"]["enum"]
+        worker = entry_worker if alternative_entry else scripted_worker
+        response = worker(body["agent"], packet, runtime={}, worker_dir=tmp_path)["response"]
         return httpx.Response(200, json={
             "id": f"fixture-{len(posts)}", "model": snapshot, "provider": "KT",
             "usage": {"prompt_tokens": 800, "completion_tokens": 120, "cost": .0012},
@@ -355,14 +369,83 @@ def test_paired_openrouter_smoke_uses_exact_route_and_resumes_without_network(tm
     client = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client(**kwargs, transport=httpx.MockTransport(handler)))
     plan = episodes.plan_openrouter_pair(tmp_path, prefix, spec, approval)
+    if alternative_entry:
+        assert plan["experiment_contract"] == m1.ENTRY_CONTRACT
+        assert plan["measurement_scope"]["data"]["synthetic"]
+        assert plan["dispatch_limit"] == 4
+        assert plan["max_inference_usd"] == "1.5417344"
+        with pytest.raises(m1.CampaignBlocked, match="approved smoke plan"):
+            episodes.run_openrouter_pair(tmp_path, prefix, spec, approval, approved_plan_sha256="unapproved")
+        assert posts == []
     report = episodes.run_openrouter_pair(tmp_path, prefix, spec, approval, approved_plan_sha256=plan["plan_sha256"])
-    assert report["status"] == "complete" and len(posts) == 6
-    assert report["comparison"]["m1_difference_right_minus_left"] > 0
+    assert report["status"] == "complete" and len(posts) == 2 * spec.slots
+    if alternative_entry:
+        for arm in report["arms"].values():
+            assert arm["experiments"][0]["candidate_policy"]["entry_rule"] == "ema_cross"
+            assert arm["experiments"][1]["declared_grounding"]["prior_tested_field"] == "entry_rule"
+    else:
+        assert report["comparison"]["m1_difference_right_minus_left"] > 0
     for arm in report["arms"].values():
         meter = arm["resources"]["model"]
-        assert meter["provider_dispatch_intents"] == 3 and meter["known_cost_usd"] == "0.0036"
-        assert meter["known_tokens"]["input_tokens"] == 2400 and meter["unknown_latency_calls"] == 0
+        assert meter["provider_dispatch_intents"] == spec.slots
+        assert float(meter["known_cost_usd"]) == pytest.approx(0.0012 * spec.slots)
+        assert meter["known_tokens"]["input_tokens"] == 800 * spec.slots and meter["unknown_latency_calls"] == 0
     assert episodes.run_openrouter_pair(
         tmp_path, prefix, spec, approval, approved_plan_sha256=plan["plan_sha256"],
     ) == report
-    assert len(posts) == 6
+    assert len(posts) == 2 * spec.slots
+
+
+def test_entry_demo_is_deterministic_and_replays_without_work(tmp_path, monkeypatch):
+    first, replicate = tmp_path / "first", tmp_path / "replicate"
+    report = demonstrate_entry(first)
+    assert demonstrate_entry(replicate) == report
+    assert (first / "episode/report.json").read_bytes() == (replicate / "episode/report.json").read_bytes()
+    assert report["resources"]["executed_scenario_backtests"] == 6
+    first_result, followup = report["experiments"]
+    assert first_result["p0_score"]["signed_worst_cagr_gain"] == pytest.approx(-0.0375744)
+    assert followup["parent_score"]["signed_worst_cagr_gain"] > 0
+    assert followup["p0_score"]["signed_worst_cagr_gain"] == 0
+    assert not first_result["grounding"]["flags"] and not followup["grounding"]["flags"]
+    journal = m1.CampaignJournal(first / "episode")
+    evidence = journal.find("diagnostic_packet", "event_id", "experiment:1")[0]["payload"]
+    signal = evidence["scenarios"]["base"]["details"]["signal_features"]
+    assert signal["matched"] == signal["executed_entries"] > 0
+    assert set(signal["features"]) == {"volume_ratio"}
+
+    def unexpected_work(*args, **kwargs):
+        pytest.fail("settled entry experiment was rerun")
+
+    monkeypatch.setattr(m1, "evaluate_policy", unexpected_work)
+    spec = episodes.EpisodeSpec(START, END, "multi-step", 2, alternative_entry=True)
+    kwargs = {
+        "data_root": first / "development-prefix", "worker": unexpected_work,
+        "researcher_id": "scripted-entry-182",
+    }
+    assert episodes.run_episode(first / "episode", spec=spec, **kwargs) == report
+    with pytest.raises(m1.CampaignBlocked, match="episode identity changed"):
+        episodes.run_episode(first / "episode", spec=replace(spec, alternative_entry=False), **kwargs)
+
+
+def test_entry_edits_reject_noop_unknown_combined_and_seen_policies(tmp_path, prefix):
+    ema = m1.policy_hash(PolicySpec(entry_rule="ema_cross"))
+    edits = [
+        (episodes.P0_HASH, {"entry_rule": "ema_cross"}),
+        (episodes.P0_HASH, {"entry_rule": "breakout"}),
+        (episodes.P0_HASH, {"entry_rule": "rsi"}),
+        (episodes.P0_HASH, {"entry_rule": "ema_cross", "exit_sessions": 5}),
+        (ema, {"entry_rule": "breakout"}),
+    ]
+
+    def worker(agent, request, **kwargs):
+        parent, change = edits[request["proposal_index"] - 1]
+        return episodes.worker_response(request, parent, change, "Test the entry grammar.")
+
+    spec = episodes.EpisodeSpec(START, END, "multi-step", len(edits), alternative_entry=True)
+    report = episodes.run_episode(tmp_path / "entry", data_root=prefix, spec=spec, worker=worker, researcher_id="entry-edits")
+    assert [row["status"] for row in report["experiments"]] == ["valid", "invalid", "invalid", "invalid", "duplicate"]
+    assert report["experiments"][-1]["candidate_policy_hash"] == episodes.P0_HASH
+    assert report["resources"]["executed_scenario_backtests"] == 4
+    legacy = _run(tmp_path / "legacy", prefix, slots=1, worker=worker)
+    assert "outside the allowed strategy grammar" in legacy["experiments"][0]["reason"]
+    assert legacy["resources"]["executed_scenario_backtests"] == 2

@@ -9,7 +9,7 @@ from statistics import stdev
 from typing import Any
 
 from core.price_volume_agents import content_hash
-from core.price_volume_research import INITIAL_EQUITY_USD, _regime_metrics
+from core.price_volume_research import ENTRY_HISTORY_SESSIONS, INITIAL_EQUITY_USD, _ema_crosses_up, _regime_metrics
 
 DIAGNOSTIC_VERSION = 1
 MIN_BUCKET_COUNT = 5
@@ -56,14 +56,16 @@ def _signal_buckets(
     buys = [fill for fill in fills if fill["side"] == "BUY"]
     sessions = data["sessions"]
     lookback = receipt["policy"]["breakout_sessions"]
+    ema_entry = receipt["policy"].get("entry_rule") == "ema_cross"
+    history_lookback = ENTRY_HISTORY_SESSIONS - 1 if ema_entry else lookback
     wanted = set()
     windows = {}
     for fill in buys:
         key = fill["ticker"], fill["date"]
         index = positions[key[1]] - 1
-        if index < lookback:
+        if index < history_lookback:
             continue
-        days = sessions[index - lookback : index + 1]
+        days = sessions[index - history_lookback : index + 1]
         windows[key] = days
         wanted.update((key[0], day) for day in days)
 
@@ -78,10 +80,9 @@ def _signal_buckets(
             if (bar.ticker, bar.date) in wanted and bar.bar_valid and bar.volume > 0:
                 observed[bar.ticker, bar.date] = bar
 
-    thresholds = {
-        "volume_ratio": (1.25, 1.5, 1.75, 2.0),
-        "breakout_margin": (0.01, 0.03, 0.05),
-    }
+    thresholds = {"volume_ratio": (1.25, 1.5, 1.75, 2.0)}
+    if not ema_entry:
+        thresholds["breakout_margin"] = (0.01, 0.03, 0.05)
     counts = {name: [0] * (len(edges) + 1) for name, edges in thresholds.items()}
     outcomes = {name: [[] for _ in counts[name]] for name in thresholds}
     closed = {(trade["ticker"], trade["entry_date"]): trade["pnl"] for trade in trades or []}
@@ -90,14 +91,21 @@ def _signal_buckets(
         bars = [observed.get((key[0], day)) for day in days]
         if any(bar is None for bar in bars):
             continue
-        previous, signal = bars[:-1], bars[-1]
+        previous, signal = bars[-lookback - 1 : -1], bars[-1]
         mean_volume = sum(bar.volume for bar in previous) / lookback
-        prior_high = max(bar.high for bar in previous)
         # Match the evaluator's multiplication order at the threshold boundary.
-        if signal.close <= prior_high or signal.volume < receipt["policy"]["volume_multiplier"] * mean_volume:
+        if signal.volume < receipt["policy"]["volume_multiplier"] * mean_volume:
             continue
+        values = {"volume_ratio": signal.volume / mean_volume}
+        if ema_entry:
+            if not _ema_crosses_up([bar.close for bar in bars], lookback):
+                continue
+        else:
+            prior_high = max(bar.high for bar in previous)
+            if signal.close <= prior_high:
+                continue
+            values["breakout_margin"] = signal.close / prior_high - 1
         matched += 1
-        values = {"volume_ratio": signal.volume / mean_volume, "breakout_margin": signal.close / prior_high - 1}
         for name, value in values.items():
             bucket = bisect_right(thresholds[name], value)
             counts[name][bucket] += 1

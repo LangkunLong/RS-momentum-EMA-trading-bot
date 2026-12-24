@@ -118,6 +118,8 @@ The deterministic measurement engine, underlying data, active objective/fitness 
 
 **Start only [#182](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/182):** investigate and implement one additional entry/exit mechanism (e.g., RSI or EMA) using the existing runner, deterministic backtester and controls. Show a reproducible offline strategy-choice → backtest → receipt-linked feedback → follow-up loop, and review a tiny real-model feasibility plan. No broad architecture redesign or automatic inference authorization.
 
+Development episodes can opt into a close-over-EMA entry with `--alternative-entry`. [Offline demonstration, results and model feasibility plan](docs/current-research/alternative-entry-182.md)
+
 The previous Phase 2 proposals #183–#187 are closed as deferred/not planned, not delivered. Reopen the minimum relevant work only if a measured blocker or next authorized test justifies it. Once the slice is verified, decide the next smallest step toward fresh-market learning; do not require a general strategy DSL, feature catalog, new separate benchmark framework or additional optimization campaigns.
 
 **Phase 1 is closed as engineering and bounded experiment work.** Independent M1 receipt/audit custody review, memory efficiency and ambiguous-provider recovery, and independent researcher improvement are deferred evidence/operational gates in [#174](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/174), not completed scientific claims. Phase 2 uses existing available data and keeps A0 and the current objective profile fixed initially. Objective-policy adaptation, prospective strategy acceptance and paper/live operation remain separate. No paid inference authorized by the roadmap.

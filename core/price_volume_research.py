@@ -52,11 +52,12 @@ _EXPOSED_METADATA_KEYS = {
 
 @dataclass(frozen=True)
 class PolicySpec:
-    """The only mutable strategy fields in the M1 research grammar."""
+    """M1 settings and the entry rule offered by opt-in research episodes."""
 
     breakout_sessions: int = 20
     volume_multiplier: float = 1.5
     exit_sessions: int = 10
+    entry_rule: str = "breakout"
 
     def __post_init__(self) -> None:
         if type(self.breakout_sessions) is not int or self.breakout_sessions not in {10, 20, 30, 40, 50, 60}:
@@ -69,6 +70,19 @@ class PolicySpec:
             raise ValueError("volume_multiplier is outside the permitted strategy grammar")
         if type(self.exit_sessions) is not int or self.exit_sessions not in {5, 10, 20}:
             raise ValueError("exit_sessions is outside the permitted strategy grammar")
+        if type(self.entry_rule) is not str or self.entry_rule not in ("breakout", "ema_cross"):
+            raise ValueError("entry_rule is outside the permitted strategy grammar")
+
+    def settings(self) -> dict[str, object]:
+        values: dict[str, object] = {
+            "breakout_sessions": self.breakout_sessions,
+            "volume_multiplier": float(self.volume_multiplier),
+            "exit_sessions": self.exit_sessions,
+        }
+        # Keep the original breakout receipt and policy hash representation.
+        if self.entry_rule != "breakout":
+            values["entry_rule"] = self.entry_rule
+        return values
 
 
 BASE_COST_SCENARIO = FrictionScenario("base", 5, 5, 0)
@@ -77,6 +91,7 @@ INITIAL_EQUITY_USD = 100_000.0
 MAX_HOLDINGS = 5
 POSITION_FRACTION = 0.20
 DISCONTINUITY_RETURN_THRESHOLD = 0.50
+ENTRY_HISTORY_SESSIONS = 200
 
 
 def _as_date(value: object, field: str) -> date:
@@ -146,6 +161,16 @@ def _scenario_dict(scenario: FrictionScenario) -> dict[str, object]:
     }
 
 
+def _ema_crosses_up(closes: list[float], span: int) -> bool:
+    """Seed the EMA at the oldest close in the eligible 200-session window."""
+    weight = 2 / (span + 1)
+    prior_ema = closes[0]
+    for close in closes[1:-1]:
+        prior_ema += weight * (close - prior_ema)
+    current_ema = prior_ema + weight * (closes[-1] - prior_ema)
+    return closes[-2] <= prior_ema and closes[-1] > current_ema
+
+
 def _signal_candidates(
     *,
     data: dict[str, Any],
@@ -157,7 +182,7 @@ def _signal_candidates(
     held_tickers: set[str],
     regime_on: bool,
 ) -> list[dict[str, object]]:
-    if not regime_on or day_index < 199:
+    if not regime_on or day_index < ENTRY_HISTORY_SESSIONS - 1:
         return []
     day = sessions[day_index]
     non_tradable = set(data.get("metadata", {}).get("non_tradable_reference_symbols", ("IWM", "QQQ", "SPY")))
@@ -170,15 +195,19 @@ def _signal_candidates(
         lookback = [ticker_rows.get(session) for session in lookback_days]
         if current is None or any(row is None for row in lookback):
             continue
-        if current["close"] <= max(row["high"] for row in lookback if row is not None):
+        if policy.entry_rule == "breakout" and current["close"] <= max(
+            row["high"] for row in lookback if row is not None
+        ):
             continue
         mean_volume = sum(row["volume"] for row in lookback if row is not None) / policy.breakout_sessions
         if current["volume"] < policy.volume_multiplier * mean_volume:
             continue
-        eligible_days = sessions[day_index - 199 : day_index + 1]
-        if any(
-            row is None or not row["bar_valid"] or row["volume"] <= 0
-            for row in (ticker_rows.get(session) for session in eligible_days)
+        eligible_days = sessions[day_index + 1 - ENTRY_HISTORY_SESSIONS : day_index + 1]
+        history = [ticker_rows.get(session) for session in eligible_days]
+        if any(row is None or not row["bar_valid"] or row["volume"] <= 0 for row in history):
+            continue
+        if policy.entry_rule == "ema_cross" and not _ema_crosses_up(
+            [row["close"] for row in history], policy.breakout_sessions
         ):
             continue
         rank_reference = ticker_rows.get(sessions[day_index - 63])
@@ -441,11 +470,7 @@ def evaluate_policy(
 
     def result_base() -> dict[str, Any]:
         return {
-            "policy": {
-                "breakout_sessions": policy.breakout_sessions,
-                "volume_multiplier": float(policy.volume_multiplier),
-                "exit_sessions": policy.exit_sessions,
-            },
+            "policy": policy.settings(),
             "scenario": _scenario_dict(friction_scenario),
             "start": start_date,
             "end": end_date,
