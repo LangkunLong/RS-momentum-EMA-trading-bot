@@ -265,6 +265,11 @@ def _request(identity, slot, data, baseline, records, evaluations):
         "sequential_feedback": _feedback(previous) if previous else None,
     }
     if fields["experiment_contract"] == ATTRIBUTION_CONTRACT:
+        fields["hypothesis_contract"]["rationale_max_characters"] = m1.HYPOTHESIS_RATIONALE_CHARACTERS
+        fields["hypothesis_contract"]["minimum_effect"] = (
+            "Specify a strictly positive minimum effect. Use fractional changes up to 1 for CAGR and drawdown, "
+            "or a positive whole number up to 1000 for closed trades."
+        )
         fields["hypothesis_contract"]["metric_attribution"] = (
             "When sequential_feedback has a valid measurement, set prior_metric_source_evidence_id to the "
             "experiment ID whose outcomes you are interpreting. Its metrics belong to that experiment, even "

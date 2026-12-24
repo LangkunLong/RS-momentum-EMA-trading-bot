@@ -37,6 +37,7 @@ MAX_WORKER_SECONDS = 180
 NORMAL_DISPATCH_BUDGET = 27
 HARD_DISPATCH_LIMIT = 30
 AGENT_CONTENT_BYTES = 6_000
+HYPOTHESIS_RATIONALE_CHARACTERS = 1_000
 REVISION_RATIONALE_CHARACTERS = 2_000
 MODEL_ID = "gpt-6.1-terra"
 REASONING_EFFORT = "xhigh"
@@ -289,7 +290,7 @@ def _validate_prediction(prediction: object, feedback: dict | None, evidence_ids
         prediction[key] for key in ("rationale", "metric", "direction", "minimum_effect", "prior_verdict")
     )
     if (
-        not isinstance(rationale, str) or not 1 <= len(rationale.strip()) <= 1000
+        not isinstance(rationale, str) or not 1 <= len(rationale.strip()) <= HYPOTHESIS_RATIONALE_CHARACTERS
         or not isinstance(metric, str) or metric not in HYPOTHESIS_METRICS
         or direction not in ("increase", "decrease")
         or type(effect) not in (int, float) or not 0 < effect <= 1000
@@ -1266,6 +1267,7 @@ def _revision_call(
     dispatch: Callable[..., dict[str, Any]] = _dispatch_once,
     revision_task: str | None = None,
     fit_development: bool = False,
+    artifact_byte_budget: int | None = None,
 ) -> dict[str, Any]:
     development = active_record["development"]
     by_panel = [list(record["proposal_summaries"]) for record in development]
@@ -1293,6 +1295,14 @@ def _revision_call(
         "selection_verdict": dict(selection_verdict),
         "evidence_ids": evidence_ids,
     }
+    if artifact_byte_budget is not None:
+        fields["artifact_contract"] = {
+            "max_serialized_utf8_bytes": artifact_byte_budget,
+            "text_budget_guidance": (
+                "This limit includes the JSON fields, lineage hash, evidence IDs and rationale. "
+                "Keep instructions and notes compact, cite only the strongest evidence, and leave room for JSON encoding."
+            ),
+        }
     request = _context(fields)
     while recent_summaries and len(canonical_json_bytes({"agent": agent, "request": request})) > MAX_REQUEST_BYTES:
         evidence_ids.remove(recent_summaries.pop(0)["evidence_id"])

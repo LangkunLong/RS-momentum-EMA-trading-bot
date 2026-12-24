@@ -125,4 +125,25 @@ The primary endpoint is mean best eligible M1 improvement in independent tasks, 
 
 Advance GEPA to adoption review only if its frozen artifact differs from both controls, its mean achieved gain exceeds each by at least 0.10 percentage points, it wins on at least 75% of the distinct independent tasks against each, and its measured inference cost stays within 125% of each control. Require at least four independent tasks and two paired draws per task. This is a preregistered engineering threshold. Four tasks still give limited statistical precision. A favorable reference score alone advances research-method evaluation and earns no achieved-improvement or adoption claim. Keep the incumbent when evidence is missing or inconclusive.
 
-Current decision is **inconclusive for adopting GEPA**. The offline campaign verifies recursive search and execution. The real OpenRouter comparison and independent evaluation require their own approved plans.
+## Historical result and GEPA recovery
+
+The approved KT search completed 144 calls and 302 scenario backtests for $0.6591215. Both GEPA reflections settled, producing serialized artifacts of 4,914 and 4,457 bytes. The earlier 4,096-byte allowance prevented both from reaching evaluation. Both M1 revisions reached selection, where overlong hypothesis rationales caused invalid proposals. Both optimizers retained A0. [Measured results and receipt identifiers](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/172#issuecomment-8012991698)
+
+The shared artifact allowance is now 5,120 bytes for A0, M1 and GEPA. Both revision prompts state that allowance, including JSON and lineage metadata. Proposal prompts state the existing 1,000-character rationale limit and the positive effect requirement. The complete episode request still fits the 16 KiB envelope. Source hashes distinguish the updated contract from the original approved run.
+
+Offline replay loaded the two exact artifacts and exercised 40 proposal requests across all eight candidate episodes using archived decisions and receipts. The largest request was 16,166 bytes and no provider calls were made. This verifies the request envelope and evaluation path with the saved artifacts.
+
+The recovery command freezes the original GEPA rewrites directly from their settled receipts and reuses the original GEPA incumbent scores and the frozen A0 and M1 controls. It evaluates each recovered researcher on the same development and selection tasks. A candidate needs a strict development fitness gain and must pass the original selection and token gate. Both candidates receive a fixed evaluation schedule. The recovered plan creates a new journal, makes no new reflection calls and evaluates no original controls again.
+
+For the two recovered artifacts and four five-slot tasks, the additional upper bound is 40 proposal calls, 96 scenario backtests, 42,024,960 reserved tokens and $15.417344 on the pinned route. The original search, exact artifacts, current source, route and budget are included in a new plan digest. Review and approve that digest and cap before dispatch.
+
+```sh
+python -m scripts.researcher_comparison gepa-recovery-plan \
+  --search "$search" --output "$recovery" --approval "$recovery_approval" > "$recovery_plan"
+
+python -m scripts.researcher_comparison gepa-recovery-run \
+  --search "$search" --output "$recovery" --approval "$recovery_approval" \
+  --approved-plan-sha256 "$approved_recovery_digest"
+```
+
+The archived incumbent used the earlier prompt contract and evidence allocation. The recovery measures whether the saved candidates can advance on those retrospective tasks under the repaired request constraints. A completed recovery may seed a separately approved independent plan with eligible data. GEPA adoption remains inconclusive until independent evaluation.

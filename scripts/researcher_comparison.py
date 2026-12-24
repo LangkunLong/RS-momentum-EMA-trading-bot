@@ -11,7 +11,7 @@ from core.price_volume_episodes import MODES, P0_HASH, EpisodeSpec, worker_respo
 from core.price_volume_fitness import BANK_SIZE, REFERENCE_SEED, freeze_reference, measure_grid, qualify
 from core.price_volume_gepa import SearchBudget
 from core.price_volume_model import load_model_approval
-from core.price_volume_optimization import Task, comparison_plan, load_frozen_search, run_comparison
+from core.price_volume_optimization import Task, comparison_plan, load_frozen_search, load_gepa_recovery, run_comparison
 from core.price_volume_research import prepare_research_prefix
 from scripts.price_volume_episode_demo import prepare_fixture, scripted_worker
 
@@ -138,6 +138,13 @@ def main(argv=None):
         _plan_options(command, independent=name.startswith("independent"))
         if name.endswith("run"):
             command.add_argument("--approved-plan-sha256", required=True)
+    for name in ("gepa-recovery-plan", "gepa-recovery-run"):
+        command = commands.add_parser(name)
+        command.add_argument("--search", type=Path, required=True)
+        command.add_argument("--output", type=Path, required=True)
+        command.add_argument("--approval", type=Path, required=True)
+        if name.endswith("run"):
+            command.add_argument("--approved-plan-sha256", required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == "reference":
@@ -148,14 +155,22 @@ def main(argv=None):
         elif args.command == "synthetic":
             result = demonstrate(args.output)
         else:
-            tasks = [Task(**row) for row in json.loads(args.tasks.read_bytes())]
             approval = load_model_approval(args.approval, comparison=True)
-            frozen = load_frozen_search(args.search) if args.command.startswith("independent") else None
-            plan, references = comparison_plan(
-                args.output, tasks, slots=args.slots, draws=args.draws, approval=approval, frozen=frozen,
-                budget=SearchBudget(2, 1) if frozen else SearchBudget(args.generations, args.mutations),
-                reflection_tokens=8192 if frozen else args.reflection_tokens, seed=172 if frozen else args.seed,
-            )
+            if args.command.startswith("gepa-recovery"):
+                recovery = load_gepa_recovery(args.search)
+                tasks = [Task(**{key: row[key] for key in Task.__dataclass_fields__}) for row in recovery["tasks"].values()]
+                plan, references = comparison_plan(
+                    args.output, tasks, slots=recovery["slots"], draws=1, budget=SearchBudget(),
+                    approval=approval, recovery=recovery,
+                )
+            else:
+                tasks = [Task(**row) for row in json.loads(args.tasks.read_bytes())]
+                frozen = load_frozen_search(args.search) if args.command.startswith("independent") else None
+                plan, references = comparison_plan(
+                    args.output, tasks, slots=args.slots, draws=args.draws, approval=approval, frozen=frozen,
+                    budget=SearchBudget(2, 1) if frozen else SearchBudget(args.generations, args.mutations),
+                    reflection_tokens=8192 if frozen else args.reflection_tokens, seed=172 if frozen else args.seed,
+                )
             result = (
                 run_comparison(plan, references, approved_sha256=args.approved_plan_sha256)
                 if args.command.endswith("run") else plan

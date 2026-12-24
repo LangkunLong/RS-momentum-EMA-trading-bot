@@ -15,12 +15,12 @@ import core.price_volume_episodes as episodes
 from core.price_volume_evaluation import EPISODE_DISCOVERY, M1_PAIRED
 from core.price_volume_fitness import VERSION as FITNESS_VERSION
 from core.price_volume_fitness import load_distribution, reference_discovery, score_episode
-from core.price_volume_gepa import ARMS, GepaResearchAdapter, SearchBudget, _m1_search, _versions
+from core.price_volume_gepa import ARMS, GepaResearchAdapter, SearchBudget, _m1_search, _selection_record, _versions
 from core.price_volume_model import budget_reservation, invoke_openrouter
 from core.price_volume_research import research_prefix_digest
 
-VERSION = "price-volume-researcher-comparison/v1"
-ARTIFACT_BYTES = 4096
+VERSION = "price-volume-researcher-comparison/v2"
+ARTIFACT_BYTES = 5 * 1024
 ACCEPTANCE = {
     "min_distinct_independent_tasks": 4, "min_matched_draws_per_task": 2,
     "min_mean_achieved_gain_over_each_control": .001,
@@ -130,7 +130,7 @@ def _budget(approval, reflect_tokens, proposals, reflections):
 
 def comparison_plan(
     output: Path, tasks: list[Task], *, slots: int, budget: SearchBudget, draws: int, seed: int = 172,
-    approval=None, reflection_tokens=8192, frozen=None,
+    approval=None, reflection_tokens=8192, frozen=None, recovery=None,
 ):
     output = output.resolve()
     if output == episodes.ROOT or output == episodes.ROOT.parent:
@@ -140,33 +140,42 @@ def comparison_plan(
     if budget.challengers > 4:
         raise ValueError("the comparison supports at most four planned rewrites per optimizer")
     independent = frozen is not None
+    if recovery is not None and independent:
+        raise ValueError("recover the historical candidates before planning independent evaluation")
+    if recovery:
+        source = Path(recovery["source"])
+        if output.is_relative_to(source) or source.is_relative_to(output):
+            raise ValueError("use a separate output directory for recovery")
     if independent:
         if slots != frozen["slots"] or frozen["synthetic"] != (approval is None):
             raise ValueError("independent evaluation must use the frozen search's episode length and inference treatment")
         settings = ("provider", "model", "model_snapshot", "endpoint", "output_tokens_per_call", "seconds_per_call")
         if approval and any(approval[key] != frozen["proposal_approval"][key] for key in settings):
             raise ValueError("independent evaluation must use the frozen search's model, route and per-call settings")
-    baseline_draws = draws if independent else draws * (1 + budget.challengers)
+    baseline_draws = draws if independent or recovery else draws * (1 + budget.challengers)
     registered, references = _task_plan(tasks, output, slots, draws, baseline_draws, independent=independent)
     if approval is not None and any(task["measurement_scope"]["data"]["synthetic"] for task in registered.values()):
         raise ValueError("the OpenRouter comparison requires historical task inputs")
-    episode_limit = len(tasks) * baseline_draws
+    if recovery:
+        _check_recovery_plan(recovery, registered, slots, draws, approval)
+    arms = ("gepa",) if recovery else ARMS
+    episode_limit = len(tasks) * baseline_draws * (len(recovery["candidates"]) if recovery else 1)
     proposal_limit = episode_limit * slots
-    reflection_limit = 0 if independent else budget.challengers
+    reflection_limit = 0 if independent or recovery else budget.challengers
     proposal_approval, reflection_approval, reservation = _budget(
-        approval, reflection_tokens, 3 * proposal_limit, 2 * reflection_limit,
+        approval, reflection_tokens, len(arms) * proposal_limit, 2 * reflection_limit,
     )
     plan = {
-        "version": VERSION, "stage": "independent" if independent else "search",
+        "version": VERSION, "stage": "independent" if independent else "gepa-recovery" if recovery else "search",
         "tasks": registered, "slots": slots, "output": str(output), "seed": seed,
-        "budget": None if independent else asdict(budget), "draws_per_candidate": draws,
+        "budget": None if independent or recovery else asdict(budget), "draws_per_candidate": draws,
         "baseline_draws": baseline_draws, "conventional_search": {"provider_calls": 0, "reference_fitness": FITNESS_VERSION},
         "memory": "off", "parent_access": "multi-step", "strategy_profile": M1_PAIRED.pin(),
         "researcher_profile": EPISODE_DISCOVERY.pin(), "a0_sha256": m1.agent_hash(m1.BASELINE_AGENT),
         "researcher_byte_budget": ARTIFACT_BYTES, "experiment_contract": episodes.ATTRIBUTION_CONTRACT,
         "episode_source_hashes": episodes._source_hashes(),
         "optimizer_source_hashes": {name: m1.file_hash(episodes.ROOT / name) for name in OPTIMIZER_SOURCES},
-        "runtime": _versions(), "arm_order": list(ARMS), "acceptance": ACCEPTANCE,
+        "runtime": _versions(), "arm_order": list(arms), "acceptance": ACCEPTANCE,
         "proposal_approval": proposal_approval, "reflection_approval": reflection_approval,
         "inference": {
             "reasoning_effort": "medium" if approval else "scripted",
@@ -178,12 +187,13 @@ def comparison_plan(
         "per_arm_maximums": {
             arm: {"episodes": episode_limit, "proposals": proposal_limit,
                   "reflections": 0 if arm == "a0" else reflection_limit, "scenarios": 2 * (slots + 1) * episode_limit}
-            for arm in ARMS
+            for arm in arms
         },
         "aggregate_reservation": reservation,
         "missing_rule": "stop matched campaign on noncomparable measurements or uncertain/unmetered provider outcome",
         "optimizer_selection": "shared reference-win scalar; frozen M1 score-gain and token gates applied to that scalar",
         "frozen_search": frozen,
+        "recovery": recovery,
     }
     return {**plan, "plan_sha256": m1.content_hash(plan)}, references
 
@@ -269,7 +279,8 @@ class SharedResearchEpisodes:
         report = episodes.run_episode(
             location, data_root=Path(task.data_root), spec=task.spec(self.plan["slots"], draw),
             worker=self.worker, researcher=artifact, researcher_id=self.plan["plan_sha256"],
-            researcher_byte_budget=ARTIFACT_BYTES, approval=self.plan["proposal_approval"], approved_plan=self.plan,
+            researcher_byte_budget=self.plan["researcher_byte_budget"],
+            approval=self.plan["proposal_approval"], approved_plan=self.plan,
             comparison_task=task.name, comparison_arm=self.arm,
         )
         result = score_episode(report, self.references[task.name])
@@ -295,10 +306,11 @@ class SharedResearchEpisodes:
             selection_verdict={"decision": "development_evidence"}, runtime=self.runtime,
             worker=self.reflection_worker, dispatch=partial(m1._dispatch_once, comparison_limit=self.limits["reflections"]),
             revision_task=REFLECTION_TASK if reflective else None, fit_development=True,
+            artifact_byte_budget=self.plan["researcher_byte_budget"],
         )
         self.revision_usage.append(revision["usage"])
         child = revision["candidate_agent"]
-        if child is not None and len(m1.canonical_json_bytes(child)) > ARTIFACT_BYTES:
+        if child is not None and len(m1.canonical_json_bytes(child)) > self.plan["researcher_byte_budget"]:
             return {**revision, "candidate_agent": None, "candidate_agent_hash": None,
                     "valid": False, "reason": "artifact_exceeds_shared_request_allowance"}
         return revision
@@ -338,6 +350,51 @@ class SharedGepaAdapter(GepaResearchAdapter):
         return record["research_score"]["research_score"]
 
 
+def _recover_gepa(service, train, selection):
+    recovery = service.plan["recovery"]
+
+    def incumbent(tasks):
+        records = []
+        for task in tasks:
+            row = recovery["incumbent_episodes"][task.name]
+            records.append({
+                "all_valid": row["discovery"]["proposal_counts"]["invalid"] == 0,
+                "all_comparable": row["fitness"]["fitness"] is not None,
+                "research_score": {"research_score": row["fitness"]["fitness"]},
+                "usage": row["resources"]["model"]["known_tokens"],
+            })
+        return _selection_record(records)
+
+    development, validation = incumbent(train), incumbent(selection)
+    baseline_development = development["research_score"]["research_score"]
+    baseline_selection = validation["research_score"]["research_score"]
+    best, best_score = m1.BASELINE_AGENT, baseline_selection
+    history = []
+    for candidate in recovery["candidates"]:
+        agent = candidate["agent"]
+        observed_dev = _selection_record(service.evaluate(agent, train))["research_score"]["research_score"]
+        observed_selection = _selection_record(service.evaluate(agent, selection))
+        decision = m1.decide_acceptance(validation, observed_selection)
+        selection_score = observed_selection["research_score"]["research_score"]
+        eligible = observed_dev > baseline_development and decision["decision"] == "accepted"
+        if eligible and selection_score > best_score:
+            best, best_score = agent, selection_score
+        evidence = {
+            "attempt": candidate["attempt"], "candidate_sha256": candidate["sha256"],
+            "development_fitness": observed_dev, "selection_fitness": selection_score,
+            "improved_development": observed_dev > baseline_development,
+            "selection_gate": decision, "eligible": eligible,
+        }
+        service.record("recovered_candidate_evaluated", evidence)
+        history.append(evidence)
+    return best, {
+        "recovery": {"incumbent_development_fitness": baseline_development,
+                     "incumbent_selection_fitness": baseline_selection, "candidates": history},
+        "selection": {"decision": "retain" if best == m1.BASELINE_AGENT else "accepted",
+                      "reference_fitness": best_score},
+    }
+
+
 def _run_arm(service, budget, frozen):
     if frozen is not None:
         agent = frozen["researchers"][service.arm]
@@ -347,6 +404,8 @@ def _run_arm(service, budget, frozen):
         return agent, {}
     train = tuple(task for task in service.tasks.values() if task.role == "development")
     selection = tuple(task for task in service.tasks.values() if task.role == "selection")
+    if service.plan.get("recovery"):
+        return _recover_gepa(service, train, selection)
     if service.arm == "a0":
         for task in (*train, *selection):
             for draw in service.plan["tasks"][task.name]["draws"]:
@@ -414,7 +473,7 @@ def run_comparison(plan, references, *, approved_sha256=None, worker=None, refle
         if plan["tasks"][name]["reference_sha256"] != reference["reference_sha256"]:
             raise m1.CampaignBlocked("reference distribution changed after the plan was frozen")
     frozen = plan["frozen_search"]
-    budget = None if frozen else SearchBudget(**plan["budget"])
+    budget = SearchBudget(**plan["budget"]) if plan["budget"] else None
     output = Path(plan["output"])
     started = monotonic()
     with m1.campaign_lock(output):
@@ -479,21 +538,117 @@ def _journal(path, identity):
     return journal
 
 
-def load_frozen_search(search: Path):
+def _completed_comparison(search: Path):
     journal = m1.CampaignJournal(search / "controller")
     records = journal.find("comparison_completed", "event_id", "complete")
-    if not records:
-        raise m1.CampaignBlocked("independent evaluation requires a completed, frozen search")
+    if len(records) != 1:
+        raise m1.CampaignBlocked("a completed, frozen comparison is required")
     report = records[0]["payload"]["report"]
     plan = report["plan"]
-    if plan["stage"] != "search" or set(report["arms"]) != set(ARMS) or report["status"] != "complete":
+    if (
+        report["status"] != "complete"
+        or m1.content_hash(plan) != m1.content_hash(journal.read("campaign_started")[0]["payload"]["identity"])
+        or plan["plan_sha256"] != m1.content_hash({key: value for key, value in plan.items() if key != "plan_sha256"})
+    ):
         raise m1.CampaignBlocked("incomplete optimizer freeze")
-    researchers = {arm: row["researcher"] for arm, row in report["arms"].items()}
-    if any(episodes.ResearcherArtifact.from_agent(agent).sha256 != report["arms"][arm]["researcher_sha256"]
-           for arm, agent in researchers.items()) or researchers["a0"] != m1.BASELINE_AGENT:
+    return report
+
+
+def _frozen_researchers(report):
+    arms = report["arms"]
+    stage = report["plan"]["stage"]
+    if stage == "search" and set(arms) == set(ARMS):
+        researchers = {arm: row["researcher"] for arm, row in arms.items()}
+    elif stage == "gepa-recovery" and set(arms) == {"gepa"}:
+        researchers = report["plan"]["recovery"]["controls"] | {"gepa": arms["gepa"]["researcher"]}
+    else:
+        raise m1.CampaignBlocked("incomplete optimizer freeze")
+    if any(episodes.ResearcherArtifact.from_agent(researchers[arm]).sha256 != row["researcher_sha256"]
+           for arm, row in arms.items()) or researchers["a0"] != m1.BASELINE_AGENT:
         raise m1.CampaignBlocked("frozen researcher identity is invalid")
+    return researchers
+
+
+def load_gepa_recovery(search: Path):
+    search = search.resolve()
+    report = _completed_comparison(search)
+    plan = report["plan"]
+    frozen = _frozen_researchers(report)
+    if plan["stage"] != "search" or not plan["proposal_approval"] or frozen["gepa"] != m1.BASELINE_AGENT:
+        raise m1.CampaignBlocked("GEPA recovery requires a completed paid search that retained A0")
+    incumbent = {row["task"]: row for row in report["arms"]["gepa"]["episodes"].values()}
+    if (
+        set(incumbent) != set(plan["tasks"]) or len(report["arms"]["gepa"]["episodes"]) != len(incumbent)
+        or any(row["status"] != "complete" or row["draw"] != "1" or row["researcher_sha256"] != plan["a0_sha256"]
+               or row["fitness"]["fitness"] is None or row["resources"]["model"]["unknown_token_calls"]
+               or row["resources"]["model"]["unknown_cost_calls"] for row in incumbent.values())
+    ):
+        raise m1.CampaignBlocked("recovery requires a complete metered GEPA incumbent draw on each task")
+
+    journal = m1.CampaignJournal(search / "gepa" / "optimizer")
+    if journal.read("campaign_started")[0]["payload"]["identity"] != {"plan_sha256": plan["plan_sha256"], "arm": "gepa"}:
+        raise m1.CampaignBlocked("GEPA reflection receipts do not belong to the source plan")
+    candidates = []
+    for event in journal.read("researcher_mutation"):
+        mutation = event["payload"]
+        if mutation["reason"] != "artifact_exceeds_shared_request_allowance":
+            continue
+        call_id = mutation["call_id"]
+        settled, _, intent = m1._call_events(journal, call_id)
+        revisions = journal.find("agent_revision", "event_id", call_id)
+        if settled is None or intent is None or len(revisions) != 1:
+            raise m1.CampaignBlocked("missing settled recovery receipt")
+        known, request = settled["result"], intent["request"]
+        revision = revisions[0]["payload"]["revision"]
+        m1._require_metered_result(known, call_id)
+        if (
+            known["status"] != "complete" or intent["agent_hash"] != plan["a0_sha256"]
+            or not revision["valid"] or revision["request_sha256"] != m1.content_hash(request)
+            or request["phase"] != "self_revision" or known.get("provider_cost_usd") is None
+            or not set(request["evidence_ids"]) <= {
+                f"{name}:1:experiment:{slot}" for name, task in plan["tasks"].items() if task["role"] == "development"
+                for slot in range(1, plan["slots"] + 1)
+            }
+        ):
+            raise m1.CampaignBlocked("untrusted recovery reflection or non-development evidence")
+        agent = m1.validate_agent_revision(known["response"], parent=m1.BASELINE_AGENT,
+                                           evidence_ids=frozenset(request["evidence_ids"]))
+        artifact = episodes.ResearcherArtifact.from_agent(agent)
+        if (
+            revision["candidate_agent"] != agent or revision["candidate_agent_hash"] != artifact.sha256
+            or not plan["researcher_byte_budget"] < len(artifact.contents) <= ARTIFACT_BYTES
+        ):
+            raise m1.CampaignBlocked("recovered artifact identity or size is incompatible")
+        candidates.append({"attempt": mutation["attempt"], "agent": agent, "sha256": artifact.sha256,
+                           "serialized_bytes": len(artifact.contents), "source_call_id": call_id})
+    if not candidates or len({item["sha256"] for item in candidates}) != len(candidates):
+        raise m1.CampaignBlocked("recovery requires distinct oversized GEPA rewrites")
     return {
-        "plan_sha256": plan["plan_sha256"], "researchers": researchers,
+        "source": str(search), "source_plan_sha256": plan["plan_sha256"], "source_report_sha256": m1.content_hash(report),
+        "slots": plan["slots"], "tasks": plan["tasks"], "source_approval": plan["proposal_approval"],
+        "candidates": candidates, "incumbent_episodes": incumbent, "controls": {arm: frozen[arm] for arm in ("a0", "m1")},
+    }
+
+
+def _check_recovery_plan(recovery, registered, slots, draws, approval):
+    previous = recovery["tasks"]
+    if slots != recovery["slots"] or draws != 1 or set(registered) != set(previous):
+        raise ValueError("recovery must use one draw on each original task with the original slot count")
+    for name, task in registered.items():
+        if any(task[key] != previous[name][key] for key in ("measurement_scope", "reference_sha256")):
+            raise ValueError("recovery requires the frozen measurements and reference bank")
+    source = recovery["source_approval"]
+    model_settings = ("provider", "model", "model_snapshot", "endpoint", "input_tokens_per_call", "output_tokens_per_call",
+                      "seconds_per_call", "input_usd_per_million", "output_usd_per_million")
+    if approval is not None and any(approval[key] != source[key] for key in model_settings):
+        raise ValueError("recovery must use the original model, route, prices and per-call settings")
+
+
+def load_frozen_search(search: Path):
+    report = _completed_comparison(search)
+    plan = report["plan"]
+    return {
+        "plan_sha256": plan["plan_sha256"], "researchers": _frozen_researchers(report),
         "slots": plan["slots"], "proposal_approval": plan["proposal_approval"],
         "synthetic": all(task["measurement_scope"]["data"]["synthetic"] for task in plan["tasks"].values()),
     }

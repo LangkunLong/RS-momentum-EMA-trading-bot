@@ -1,6 +1,7 @@
 import json
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -8,7 +9,10 @@ import core.price_volume_agents as m1
 import core.price_volume_episodes as episodes
 from core.price_volume_evaluation import EPISODE_DISCOVERY, M1_PAIRED
 from core.price_volume_fitness import VERSION, qualify, score_episode
-from core.price_volume_optimization import _budget, _independent_result, load_frozen_search, run_comparison
+from core.price_volume_optimization import (
+    ARTIFACT_BYTES, SharedResearchEpisodes, _budget, _independent_result, _recover_gepa, load_frozen_search,
+    load_gepa_recovery, run_comparison,
+)
 from scripts.price_volume_episode_demo import END, START, prepare_fixture, scripted_worker
 from scripts.researcher_comparison import demonstrate
 
@@ -81,14 +85,19 @@ def test_reference_fails_closed_on_incompatible_or_missing_measurements():
 
 def test_revised_artifact_replay_and_prior_metric_source(tmp_path):
     prefix = prepare_fixture(tmp_path / "market")
-    agent = {**m1.BASELINE_AGENT, "instruction": "Test the source of the prior metric before explaining an edit."}
+    agent = {**m1.BASELINE_AGENT, "instruction": "Test the source of the prior metric before explaining an edit.",
+             "research_notes": "Large saved notes. " * 243}
     artifact = episodes.ResearcherArtifact.from_agent(agent)
+    assert 4096 < len(artifact.contents) <= ARTIFACT_BYTES
     agent["instruction"] = "A later mutation"
     assert artifact.agent["instruction"] != agent["instruction"]
     calls = []
 
     def worker(researcher, request, **kwargs):
         assert m1.agent_hash(researcher) == artifact.sha256
+        assert request["hypothesis_contract"]["rationale_max_characters"] == m1.HYPOTHESIS_RATIONALE_CHARACTERS
+        assert "strictly positive" in request["hypothesis_contract"]["minimum_effect"]
+        assert len(m1.canonical_json_bytes({"agent": researcher, "request": request})) <= m1.MAX_REQUEST_BYTES
         calls.append(request["proposal_index"])
         response = scripted_worker(researcher, request, **kwargs)
         if request["proposal_index"] == 2:
@@ -99,7 +108,8 @@ def test_revised_artifact_replay_and_prior_metric_source(tmp_path):
 
     output = tmp_path / "episode"
     kwargs = {"data_root": prefix, "spec": episodes.EpisodeSpec(START, END, "multi-step", 3),
-              "worker": worker, "researcher_id": "attribution-fixture", "researcher": artifact}
+              "worker": worker, "researcher_id": "attribution-fixture", "researcher": artifact,
+              "researcher_byte_budget": ARTIFACT_BYTES}
     first = episodes.run_episode(output, **kwargs)
     assert first["status"] == "complete"
     assert first["identity"]["researcher_artifact_sha256"] == artifact.sha256
@@ -110,6 +120,97 @@ def test_revised_artifact_replay_and_prior_metric_source(tmp_path):
     assert calls == [1, 2, 3]
     with pytest.raises(m1.CampaignBlocked, match="episode identity changed"):
         episodes.run_episode(output, **{**kwargs, "researcher": episodes.ResearcherArtifact.from_agent(agent)})
+
+
+def test_recovery_loads_exact_settled_artifact_without_reflecting_again(tmp_path):
+    baseline = m1.BASELINE_AGENT
+    parent = m1.agent_hash(baseline)
+    task = {"name": "dev", "role": "development", "start": START, "end": END, "data_root": "fixture",
+            "reference": "fixture-reference", "manifest_sha256": "fixture", "provenance": "fixture"}
+    proposal = {"proposal_approval": {"provider": "openrouter"}, "stage": "search", "a0_sha256": parent,
+                "slots": 3, "tasks": {"dev": task}, "researcher_byte_budget": 4096}
+    proposal["plan_sha256"] = m1.content_hash(proposal)
+    controller = m1.CampaignJournal(tmp_path / "controller", create_identity=proposal)
+    optimizer = m1.CampaignJournal(tmp_path / "gepa" / "optimizer", create_identity={
+        "plan_sha256": proposal["plan_sha256"], "arm": "gepa",
+    })
+    source = {"event_id": "complete", "report": {"status": "complete", "plan": proposal, "arms": {
+        arm: {"researcher": baseline, "researcher_sha256": parent} for arm in ("a0", "m1", "gepa")
+    }}}
+    source["report"]["arms"]["gepa"]["episodes"] = {"incumbent-dev": {
+        "task": "dev", "status": "complete", "draw": "1", "researcher_sha256": parent,
+        "fitness": {"fitness": .5}, "resources": {"model": {"unknown_token_calls": 0, "unknown_cost_calls": 0}},
+    }}
+    controller.append("comparison_completed", source)
+    evidence = "dev:1:experiment:1"
+    agent = {"instruction": "A revision grounded in the recorded null result.", "research_notes": "notes. " * 650,
+             "parent_agent_hash": parent, "evidence_ids": [evidence], "rationale": "The measured alternative failed."}
+    artifact = episodes.ResearcherArtifact.from_agent(agent)
+    assert 4096 < len(artifact.contents) <= ARTIFACT_BYTES
+    request = {"phase": "self_revision", "evidence_ids": [evidence]}
+    usage = {"input_tokens": 100, "output_tokens": 100, "cached_input_tokens": 0}
+    optimizer.append("dispatch_intent", {"call_id": "revision", "agent_hash": parent, "request": request})
+    optimizer.append("worker_settled", {"call_id": "revision", "result": {
+        "status": "complete", "response": agent, "usage": usage, "provider_cost_usd": "0.01",
+    }})
+    optimizer.append("agent_revision", {"event_id": "revision", "revision": {
+        "valid": True, "candidate_agent": agent, "candidate_agent_hash": artifact.sha256,
+        "request_sha256": m1.content_hash(request),
+    }})
+    optimizer.append("researcher_mutation", {"attempt": 1, "call_id": "revision",
+                                              "reason": "artifact_exceeds_shared_request_allowance"})
+    recovery = load_gepa_recovery(tmp_path)
+    assert recovery["candidates"] == [{"attempt": 1, "source_call_id": "revision", "agent": agent,
+                                      "sha256": artifact.sha256, "serialized_bytes": len(artifact.contents)}]
+    assert len(optimizer.read("dispatch_intent")) == 1
+
+
+def test_both_revision_workers_see_shared_byte_budget(tmp_path):
+    journal = m1.CampaignJournal(tmp_path / "optimizer", create_identity={"fixture": True})
+    evidence = "dev:1:experiment:1"
+    task = {"name": "dev", "role": "development", "start": START, "end": END, "data_root": "fixture",
+            "reference": "fixture-reference", "manifest_sha256": "fixture", "provenance": "fixture"}
+    caps = []
+
+    def worker(agent, request, **kwargs):
+        caps.append(request["artifact_contract"]["max_serialized_utf8_bytes"])
+        return {
+            "status": "complete", "usage": {"input_tokens": 1, "output_tokens": 1},
+            "response": {"instruction": "A measured revision.", "research_notes": "notes. " * 650,
+                         "parent_agent_hash": m1.agent_hash(agent), "evidence_ids": [evidence], "rationale": "Reason."},
+        }
+
+    plan = {"per_arm_maximums": {"gepa": {"reflections": 2}}, "researcher_byte_budget": ARTIFACT_BYTES,
+            "tasks": {"dev": task}, "reflection_approval": None}
+    service = SharedResearchEpisodes("gepa", journal, plan, {}, worker, worker)
+    records = [{"panel": "dev", "proposal_summaries": [{"evidence_id": evidence}]}]
+    for attempt, reflective in enumerate((False, True), 1):
+        result = service.revise(m1.BASELINE_AGENT, records, attempt=attempt, reflective=reflective)
+        assert result["valid"] and len(m1.canonical_json_bytes(result["candidate_agent"])) > 4096
+    assert caps == [ARTIFACT_BYTES, ARTIFACT_BYTES]
+
+
+def test_recovered_candidates_need_both_development_and_selection_gates():
+    train, selection = (SimpleNamespace(name="dev"),), (SimpleNamespace(name="val"),)
+    usage = {"input_tokens": 100, "output_tokens": 100, "cached_input_tokens": 0}
+    baseline = {"discovery": {"proposal_counts": {"invalid": 0}}, "fitness": {"fitness": .5},
+                "resources": {"model": {"known_tokens": usage}}}
+    agents = [{**m1.BASELINE_AGENT, "instruction": instruction} for instruction in ("first", "second")]
+    recovery = {"incumbent_episodes": {"dev": baseline, "val": baseline}, "candidates": [
+        {"attempt": attempt, "agent": agent, "sha256": m1.agent_hash(agent)} for attempt, agent in enumerate(agents, 1)
+    ]}
+    scores = {("first", "dev"): .4, ("first", "val"): .8, ("second", "dev"): .6, ("second", "val"): .7}
+    recorded = []
+
+    def evaluate(agent, tasks):
+        return [{"research_score": {"research_score": scores[agent["instruction"], task.name]}, "usage": usage,
+                 "all_valid": True, "all_comparable": True} for task in tasks]
+
+    service = SimpleNamespace(plan={"recovery": recovery}, evaluate=evaluate, record=lambda *event: recorded.append(event))
+    agent, results = _recover_gepa(service, train, selection)
+    assert agent == agents[1]
+    assert [row["eligible"] for row in results["recovery"]["candidates"]] == [False, True]
+    assert len(recorded) == 2
 
 
 def test_sealed_audit_cannot_be_authorized_as_optimizer_or_independent_task():
