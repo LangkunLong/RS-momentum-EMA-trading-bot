@@ -82,4 +82,6 @@ The journal rebuild verified both reports, request digests, parent and candidate
 
 The completed run wrote `.artifacts/issue-182-smoke/comparison.json` and one `events.sqlite3` journal per mode under the same directory.
 
-The next step is one separately scoped read-only follow-up on a newly frozen point-in-time observation window using the existing shadow workflow and a predeclared P0 comparison.
+## Completion and handoff
+
+Merged into main via [PR #188](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/pull/188). The development-only spike and approved synthetic smoke satisfy #182; #181 is closed. The next step is [#189](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/189), a separately scoped read-only prospective research cycle using the existing shadow workflow. EMA is not yet enabled in the forward proposal contract; no forward or independent efficacy claim, and no additional inference authorization.
