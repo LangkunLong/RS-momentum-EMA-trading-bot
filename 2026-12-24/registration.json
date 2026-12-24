@@ -1,0 +1,160 @@
+{
+  "candidate": {
+    "breakout_sessions": 20,
+    "entry_rule": "ema_cross",
+    "exit_sessions": 10,
+    "volume_multiplier": 1.5
+  },
+  "coverage_gaps": [],
+  "feedback": null,
+  "incumbent": {
+    "breakout_sessions": 20,
+    "exit_sessions": 10,
+    "volume_multiplier": 1.5
+  },
+  "next_session": {
+    "close": "2026-12-24T18:00:00+00:00",
+    "date": "2026-12-24",
+    "open": "2026-12-24T14:30:00+00:00"
+  },
+  "observations": [],
+  "prepared_at": "2026-12-24T03:52:34.699418+00:00",
+  "preregistration": {
+    "changes": {
+      "entry_rule": "ema_cross"
+    },
+    "context_sha256": "cf57f9190aeae4f8d1dc822e7aa53b0af686e6b058f3b74f37f56303c0b7bd0e",
+    "evidence_ids": [
+      "warmup"
+    ],
+    "parent_policy_hash": "dea3aacc6dc1500995abff9ddcef50cb048aef0f1f96ad9f257ddcbbbd749811",
+    "prediction": {
+      "direction": "increase",
+      "metric": "cagr",
+      "minimum_effect": 0.005,
+      "prior_verdict": null,
+      "rationale": "Warmup evidence: SPY +2.17% over the prior 20-session window but below its 200-session SMA, i.e. a short-term rebound inside a weak longer regime. Hypothesis: EMA-cross entries can join such rebounds before a 20-session-high breakout and raise CAGR. Isolating entry_rule tests this mechanism; no improvement, or a decrease in closed_trades, would instead support delayed or filtered timing. This is an untested forward hypothesis, not a measured outcome."
+    }
+  },
+  "prior_feedback": null,
+  "registered_at": "2026-12-24T03:56:17.408061+00:00",
+  "researcher_context_sha256": "cf57f9190aeae4f8d1dc822e7aa53b0af686e6b058f3b74f37f56303c0b7bd0e",
+  "search": {
+    "breakout_sessions": 20,
+    "exit_sessions": 10,
+    "volume_multiplier": 1.75
+  },
+  "source": "alpaca:iex:split",
+  "status": "awaiting_observations",
+  "symbols": [
+    "AAPL",
+    "MSFT",
+    "NVDA",
+    "SPY"
+  ],
+  "trial_sha256": "23373d53980205f177656c4bc554dc3cf0245c2b7767db889d773b1d1f1a1652",
+  "warmup_sessions": 220,
+  "warmup_through": "2026-12-23",
+  "window": [
+    {
+      "close": "2026-12-24T18:00:00+00:00",
+      "date": "2026-12-24",
+      "open": "2026-12-24T14:30:00+00:00"
+    },
+    {
+      "close": "2026-12-28T21:00:00+00:00",
+      "date": "2026-12-28",
+      "open": "2026-12-28T14:30:00+00:00"
+    },
+    {
+      "close": "2026-12-29T21:00:00+00:00",
+      "date": "2026-12-29",
+      "open": "2026-12-29T14:30:00+00:00"
+    },
+    {
+      "close": "2026-12-30T21:00:00+00:00",
+      "date": "2026-12-30",
+      "open": "2026-12-30T14:30:00+00:00"
+    },
+    {
+      "close": "2026-12-31T21:00:00+00:00",
+      "date": "2026-12-31",
+      "open": "2026-12-31T14:30:00+00:00"
+    },
+    {
+      "close": "2027-01-04T21:00:00+00:00",
+      "date": "2027-01-04",
+      "open": "2027-01-04T14:30:00+00:00"
+    },
+    {
+      "close": "2027-01-05T21:00:00+00:00",
+      "date": "2027-01-05",
+      "open": "2027-01-05T14:30:00+00:00"
+    },
+    {
+      "close": "2027-01-06T21:00:00+00:00",
+      "date": "2027-01-06",
+      "open": "2027-01-06T14:30:00+00:00"
+    },
+    {
+      "close": "2027-01-07T21:00:00+00:00",
+      "date": "2027-01-07",
+      "open": "2027-01-07T14:30:00+00:00"
+    },
+    {
+      "close": "2027-01-08T21:00:00+00:00",
+      "date": "2027-01-08",
+      "open": "2027-01-08T14:30:00+00:00"
+    },
+    {
+      "close": "2027-01-11T21:00:00+00:00",
+      "date": "2027-01-11",
+      "open": "2027-01-11T14:30:00+00:00"
+    },
+    {
+      "close": "2027-01-12T21:00:00+00:00",
+      "date": "2027-01-12",
+      "open": "2027-01-12T14:30:00+00:00"
+    },
+    {
+      "close": "2027-01-13T21:00:00+00:00",
+      "date": "2027-01-13",
+      "open": "2027-01-13T14:30:00+00:00"
+    },
+    {
+      "close": "2027-01-14T21:00:00+00:00",
+      "date": "2027-01-14",
+      "open": "2027-01-14T14:30:00+00:00"
+    },
+    {
+      "close": "2027-01-15T21:00:00+00:00",
+      "date": "2027-01-15",
+      "open": "2027-01-15T14:30:00+00:00"
+    },
+    {
+      "close": "2027-01-19T21:00:00+00:00",
+      "date": "2027-01-19",
+      "open": "2027-01-19T14:30:00+00:00"
+    },
+    {
+      "close": "2027-01-20T21:00:00+00:00",
+      "date": "2027-01-20",
+      "open": "2027-01-20T14:30:00+00:00"
+    },
+    {
+      "close": "2027-01-21T21:00:00+00:00",
+      "date": "2027-01-21",
+      "open": "2027-01-21T14:30:00+00:00"
+    },
+    {
+      "close": "2027-01-22T21:00:00+00:00",
+      "date": "2027-01-22",
+      "open": "2027-01-22T14:30:00+00:00"
+    },
+    {
+      "close": "2027-01-25T21:00:00+00:00",
+      "date": "2027-01-25",
+      "open": "2027-01-25T14:30:00+00:00"
+    }
+  ]
+}
