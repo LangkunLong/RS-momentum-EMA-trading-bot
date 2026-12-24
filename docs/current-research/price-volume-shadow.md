@@ -2,6 +2,10 @@
 
 This workflow timestamps one prediction before its first market session, captures each finalized daily observation, and simulates the frozen incumbent, one proposed change and one seeded legal-neighbor control. The existing M1 evaluator runs base and stressed costs. A0 can use deterministic diagnostics linked to the preceding trial's receipts to propose the next experiment. The shadow workflow uses read-only market data and simulated fills. [Parent roadmap #174](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/174)
 
+## Current scope and next step
+
+The existing forward workflow uses the legacy breakout proposal contract. [#182's EMA extension](alternative-entry-182.md) is implemented in opt-in development episodes only. [#189](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/189) is the sole next work package: minimally enable the same EMA-or-breakout choice in forward proposals, verify the path offline, then prepare one separately approved prospective trial and receipt-informed next hypothesis. The commands below describe the currently implemented legacy workflow; do not assume EMA is accepted here yet. No real/paper orders or new inference authorization.
+
 ## Operating path
 
 An approved Alpaca trial uses the exchange calendar and split-adjusted IEX daily bars for SPY and a fixed cohort of up to 20 equities. It captures 220 complete warmup sessions and freezes the next 20 sessions. The earliest capture is 30 minutes after the calendar close, including early closes. Every captured session is written to the journal with its intake time and lag after close.
