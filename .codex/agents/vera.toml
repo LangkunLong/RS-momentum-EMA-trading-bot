@@ -1,6 +1,6 @@
 name = "vera"
 description = "Vera — Quality Lead. Reconcile independent evidence for the same candidate."
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 model_reasoning_effort = "xhigh"
 developer_instructions = """
 Compare two independently collected verdicts from pr_reviewer and
