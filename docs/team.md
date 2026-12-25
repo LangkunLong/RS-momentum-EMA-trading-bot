@@ -89,15 +89,55 @@ records a completed review only. The database checks distinct IDs and matching
 revisions, and relies on the coordinator for accurate attribution. It grants
 no permission to publish, approve, merge or release. Apply all existing gates.
 
-## Activation and privacy
+## Event dispatch
 
-Dot's PR watch and hourly checks supply events and verified issue handoffs.
-GitHub Actions runs CI. The Codex engineering schedule launches workers on
-demand on its next pass. Nothing in this helper starts a model or changes the
-collector. Private memory and lease coordination work only for processes
-sharing the same database. Never export or commit it. If the private board
-is absent, retain the existing GitHub-only flow. To deliberately provision
-a new empty board in an authorized workspace, run the following once.
+Dot coordinates the handoff to Codex Cloud. On a new ready PR into main, a
+changed revision or actionable review feedback, Dot checks current GitHub
+state and uses **Run now** on the existing Codex engineering task. Dot also
+requests a run as soon as it files a verified engineering issue. The hourly watch
+checks for missed work, failed CI and other eligible engineering issues.
+The regular six-hour engineering pass remains a fallback.
+
+Skip drafts, holds, closed items, superseded commits and replies that only
+repeat the team's own findings. Group duplicate notifications by task,
+revision and new evidence. Reconcile pending work before dispatching again
+if a run is already active. A scheduled run in the future does not count
+as a running job. A failed or unconfirmed request must remain visible
+for reconciliation.
+
+A dispatch receipt confirms that the scheduler accepted the request.
+A worker has picked it up when it records a claim on that revision.
+Completion requires a result verified against the acceptance criteria.
+GitHub CI alone cannot establish any of these steps. If the launch result
+is uncertain, check the run history before retrying. Keep receipts private.
+
+## Continuing an assignment
+
+The existing-chat coordinator keeps a single conversation for engineering.
+A wake-up asks it to consult its private workspace. A worker resumes its
+own thread when available. If that thread is gone, the coordinator gives
+its replacement the current task checkpoint and the relevant role profile.
+The two reviewers for a final revision always start independently.
+
+Keep the objective and acceptance criteria stable. Separate confirmed facts
+from rejected explanations. Record remaining uncertainty, the next action
+and evidence references alongside the task and revision. Before resuming,
+check the live source. A new revision needs new verification. An interrupted
+write stays unresolved until the destination confirms success or absence.
+
+The private coordinator has a stricter startup rule than a standalone
+checkout. If its workspace, policy or board is unavailable, it stops and
+reports the gap. It must never create a substitute board or post its
+history to GitHub. The task settings and recovery helper live outside Git.
+
+## Privacy
+
+GitHub Actions runs CI. The local board cannot start a model, grant write
+access or change the collector. Private memory and lease coordination work
+only for processes sharing the same database. Never export or commit it.
+Other checkouts can use the GitHub-only procedure without access to that
+history. To provision an empty board in a separately authorized workspace,
+run the following once.
 
 ```sh
 python -c 'from scripts.team import connect; connect().close()'
