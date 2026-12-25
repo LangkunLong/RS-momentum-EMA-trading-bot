@@ -138,12 +138,19 @@ The #172 comparison runs frozen A0 and revised researcher artifacts through that
 
 ## Setup and offline checks
 
-Use Python 3.11 or newer. Create a virtual environment and install dependencies:
+For Codex Cloud, see the [project workflow](docs/cloud-development.md). From the repository root in a trusted checkout, prepare Python 3.11 or newer and run the offline checks.
+
+```sh
+sh scripts/setup-codex.sh
+.venv/bin/python -m scripts.verify
+```
+
+The setup script creates or reuses `.venv` and installs the same dependencies as the CI test job, including GEPA. The verifier runs Ruff, compilation, the offline test suite and two matching synthetic M1 campaigns. It removes the temporary demo files on exit. To set up manually and run individual checks, use the following commands.
 
 ```sh
 python -m venv .venv
 . .venv/bin/activate
-python -m pip install -r requirements.txt
+python -m pip install -r requirements.txt '.[gepa]'
 python -m pytest -q --no-cov -m 'not integration'
 python -m ruff check .
 python -m compileall -q core scripts tests price_volume_research.py
