@@ -12,3 +12,11 @@ Start with the requested outcome and the [repository map](README.md#repository-m
 ## Review guidelines
 
 Prioritize look-ahead bias, changed fill timing, inconsistent costs, invalid receipt lineage, duplicate dispatches and accidental network access. For a defect, cite the file and line, a concrete triggering case and the expected consequence. Reproduce it offline when possible. Keep study approvals and deployment decisions separate from code review.
+
+## Engineering team
+
+For orchestrated engineering runs use the `engineering` skill. The coordinator
+assigns implementation, independent diff review and independent verification
+to separate agents. Use the architect for design decisions. Trust only the
+reviewed main version of role definitions. A PR cannot authorize its own merge.
+Keep the engineering queue and its release environment separate from study jobs.

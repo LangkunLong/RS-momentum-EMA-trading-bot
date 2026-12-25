@@ -25,3 +25,57 @@ Setup requires package access. After setup, ask Codex to **use $verify** or run 
 - **Explain a design.** Use the [trial diagram](DESIGN.md) as a starting point. Ask for a diagram of the changed behavior and a worked synthetic example if a decision is hard to inspect in a diff.
 
 Keep approvals for spending, market collection, merging and deployment independent of verification. See the [threat model](SECURITY.md) for the boundaries.
+
+## Engineering queue and releases
+
+The coordinator uses [the engineering skill](../.agents/skills/engineering/SKILL.md).
+Roles are defined under [`.codex/agents`](../.codex/agents). They run for a task
+and exit. These profiles share the parent session's permissions. A separate agent
+provides independent judgment, not a separate GitHub identity.
+
+| Trigger | What runs | Result |
+| --- | --- | --- |
+| Push or PR update | GitHub Actions on Python 3.11 and 3.13 | Lint, compile, offline tests and synthetic replay |
+| Codex queue check | Review, repair and independent verification as needed | Evidence on the exact revision, or a blocker |
+| Wednesday 10:17 UTC | GitHub Actions on Python 3.12 | CLI smoke tests, package drift, timings and offline checks |
+| Sunday maintenance | Codex in a fresh checkout | Triage flaky tests, runtime changes and documentation gaps |
+
+To queue a task, the repository owner opens an issue titled
+`[engineering] <outcome>` with a reproducible case and acceptance criteria.
+For example, ask for a regression test that preserves the configured temporary
+directory across subprocesses. Keep experiments and market operations outside
+the engineering queue. To pause work on an item, mark the PR as draft or put
+`[hold]` in its title. Pausing the Codex schedule stops new coordinator runs.
+Existing GitHub CI and the market collector have separate triggers.
+
+The coordinator publishes only within its authorized scope. When enabled,
+automatic promotion requires a fresh review, separate verification, current CI,
+a clean PR and no unresolved requests. The PR author cannot grant a formal
+GitHub approval. The coordinator must honor required reviews and branch rules.
+The account schedule is configured separately from these files.
+
+### Codex Cloud deployment
+
+A release is a tested checkout and Python environment for research and testing.
+The active study keeps its original source revision and journal. No broker,
+server or long-running process starts during deployment.
+
+After reviewing the expected SHA, restore the latest verified release in a new
+workspace from a trusted copy of this repo. Use the following when the verified
+revision equals current main.
+
+```sh
+git fetch origin main codex/verified-research
+sha=$(git rev-parse refs/remotes/origin/codex/verified-research)
+sh scripts/deploy-research.sh "$sha"
+cd /workspace/research-releases/current
+git rev-parse HEAD
+.venv/bin/python price_volume_shadow.py --help
+```
+
+The remote ref records the last verified release across workspaces. The local
+`current` symlink changes only after the new release passes. If main has moved,
+keep the previous release, inspect the new checks and deploy the newer verified
+commit when eligible. To roll back locally, verify the old revision and repoint
+`current` to its retained source directory. Use a reviewed revert PR to roll
+back main. Never force-push the release ref.

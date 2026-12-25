@@ -16,6 +16,7 @@ def main() -> int:
     # Only pass OS/runtime settings. In particular, leave provider credentials,
     # PYTHONOPTIMIZE (the demo uses assertions) and PYTEST_ADDOPTS behind.
     keep = {
+        "AGENT_LOOP_TEST_TMP_ROOT",
         "PATH",
         "HOME",
         "LANG",
@@ -45,7 +46,7 @@ def main() -> int:
         run("-m", "compileall", "-q", "-x", r"[/\\](\.git|\.worktrees|\.artifacts|\.venv)[/\\]", ".")
         # The GEPA tests otherwise skip silently when the optional extra is absent.
         run("-c", "import gepa")
-        run("-m", "pytest", "-q", "--no-cov", "-m", "not integration")
+        run("-m", "pytest", "-q", "--durations=10", "--no-cov", "-m", "not integration")
         with tempfile.TemporaryDirectory(prefix="m1-verify-") as tmp:
             if Path(tmp).resolve().is_relative_to(ROOT):
                 raise SystemExit("Set TMPDIR to a writable directory outside the checkout.")

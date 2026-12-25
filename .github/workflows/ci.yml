@@ -65,6 +65,7 @@ jobs:
         run: python -m pytest -q --no-cov -m "not integration"
 
       - name: Verify synthetic M1 replay
+        id: replay
         run: python -m scripts.m1_offline_demo --output "$RUNNER_TEMP/m1-demo"
 
       - name: Report test outcome
@@ -72,4 +73,5 @@ jobs:
         run: |
           echo "### Offline tests" >> "$GITHUB_STEP_SUMMARY"
           echo "Python: ${{ matrix.python-version }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "Outcome: ${{ steps.pytest.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Pytest: ${{ steps.pytest.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Synthetic replay: ${{ steps.replay.outcome }}" >> "$GITHUB_STEP_SUMMARY"
