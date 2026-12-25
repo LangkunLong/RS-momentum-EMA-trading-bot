@@ -249,6 +249,31 @@ class LearningScorecardTest(unittest.TestCase):
         self.assertEqual(d["semantic_evidence_use"]["status"], "unscorable")
         self.assertNotIn("hit", d["next_choice"])
 
+    def test_duplicate_scenario_hash_is_hard_invalid_even_with_matching_receipt_rows(self):
+        c = sample()
+        scenarios = c["registration"]["scenarios"]
+        scenarios["stress"] = scenarios["base"]
+        for row in c["receipts"]:
+            if row["scenario"] == "stress":
+                row["scenario_sha256"] = scenarios["base"]
+        d = assess(c)
+        self.assertEqual(d["identity"]["status"], "fail")
+        self.assertIn("distinct base/stress scenario hashes required", d["identity"]["reason"])
+        self.assertEqual(d["strategy_measurement"]["status"], "unscorable")
+        self.assertNotIn("receipts_verified", d["strategy_measurement"])
+
+    def test_trial_hash_cannot_stand_in_for_observations_even_with_matching_receipt_scopes(self):
+        c = sample()
+        trial_hash = c["identity"]["trial_sha256"]
+        c["identity"]["observation_sha256"] = trial_hash
+        for row in c["receipts"]:
+            row["scope"]["observation_sha256"] = trial_hash
+        d = assess(c)
+        self.assertEqual(d["identity"]["status"], "fail")
+        self.assertIn("trial and forward observation hashes must be distinct", d["identity"]["reason"])
+        self.assertEqual(d["strategy_measurement"]["status"], "unscorable")
+        self.assertNotIn("receipts_verified", d["strategy_measurement"])
+
     def test_five_receipts_not_six(self):
         c=sample()
         c["receipts"].pop()

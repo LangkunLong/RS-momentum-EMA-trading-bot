@@ -73,6 +73,8 @@ def identity(card):
             raise ValueError(f"missing or invalid {field}")
     if ref["observation_sha256"] is not None and not ishash(ref["observation_sha256"]):
         raise ValueError("invalid observation hash")
+    if ref["observation_sha256"] == ref["trial_sha256"]:
+        raise ValueError("trial and forward observation hashes must be distinct")
     if exposure["arm"] not in ("shown", "masked") or not all(ids(exposure[f]) for f in
             ("available_ids", "shown_ids", "cited_ids", "surface_cues")):
         raise ValueError("invalid exposure records")
@@ -169,8 +171,10 @@ def measurement(card):
     arms = reg["policies"]
     if set(arms) != set(ARMS) or len(set(arms.values())) != len(ARMS) or not all(map(ishash, arms.values())):
         raise ValueError("exact three distinct policy hashes required")
-    if set(reg["scenarios"]) != set(SCENARIOS) or not all(map(ishash, reg["scenarios"].values())):
-        raise ValueError("base/stress scenario hashes required")
+    scenarios = reg["scenarios"]
+    if (set(scenarios) != set(SCENARIOS) or not all(map(ishash, scenarios.values()))
+            or len(set(scenarios.values())) != len(SCENARIOS)):
+        raise ValueError("distinct base/stress scenario hashes required")
     predecessor = {"kind": "edit", "parent_policy": reg["comparison_parent"], "edit": reg["actual_edit"]}
     if (reg["comparison_parent"] != arms["p0"] or card["design"]["allowed_parents"] != [arms["p0"]]
             or not legal(card, predecessor) or type(reg["seeded_search_seed"]) is not int):
@@ -198,7 +202,7 @@ def measurement(card):
                 or link["source_event_id"] in source_events):
             raise ValueError(f"invalid or duplicate receipt identity: {key}")
         if (row["scope"] != required_scope or row["policy_sha256"] != arms[row["arm"]]
-                or row["scenario_sha256"] != reg["scenarios"][row["scenario"]] or expected.get(key) != link):
+                or row["scenario_sha256"] != scenarios[row["scenario"]] or expected.get(key) != link):
             raise ValueError(f"receipt scope/policy/scenario/link mismatch: {key}")
         if row["verification"] not in ("verified", "pending", "mismatch"):
             raise ValueError("invalid receipt verification tag")
