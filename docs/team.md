@@ -76,6 +76,28 @@ item. Only use `resume "$ITEM" "new evidence"` after resolving the cause.
 
 On Vera's claim, launch fresh pr_reviewer and independent_verifier contexts
 separately. Give neither worker the other's verdict or previous conclusions.
+Before dispatch, the coordinator verifies the current public base and head, the
+full changed-file list and candidate trust. Prepare both exact Git objects in a
+clean local source on Dot's computer, then give the verifier a separate
+writable checkout at the head and a disposable scratch directory outside it.
+Reuse the prepared Python 3.11+ environment with GEPA.
+
+The reviewer needs read-only evidence. The verifier must prove its own write
+ability by creating, reading and removing a small file in disposable scratch.
+Use fresh HOME and TMPDIR in scratch; pass no secrets or GitHub write
+credentials and keep GitHub writes with the coordinator. Verify the exact
+base/head and clean checkout. From the candidate checkout run
+`python -m scripts.verify` with the prepared interpreter, then a negative case
+and a passing control. Report the actual outcome and limitations.
+
+Two observed failure modes are a read-only verifier and a failed anonymous
+clone due to DNS. For a trusted candidate, stage the exact public Git objects
+locally before delegation so the verifier need not fetch from the network.
+If scratch is read-only, assign a fresh execution-capable verifier; if the
+objects, writable checkout or environment are unavailable, block. Never request
+credentials, run untrusted code or substitute static checks, CI or the
+engineer's pass for independent execution.
+
 After both finish, record observed passes only, using actual distinct worker
 IDs and the base and head from the reviewed revision.
 
