@@ -1,9 +1,10 @@
 # Private engineering board
 
-The Cloud coordinator runs this procedure in the designated workspace. GitHub
-remains authoritative for public work. Local history belongs only to this
-workspace. A different Cloud instance has no access to it. A workspace reset
-can lose it. No remote database, state branch, daemon or API key is required.
+[Dot's engineering workspace](../README.md#dot-engineering-workspace) uses a
+private board on Dot's own computer. The commands below describe the repository
+helper. Dot's account watches start work. The helper stores state and has no
+scheduler. Use it only on the intended machine. A separate Codex Cloud checkout
+has its own local state and cannot resume Dot's claims.
 
 ## Pick up work
 
@@ -37,7 +38,8 @@ python -m scripts.team handoff "$ITEM" "$TOKEN" review "Review the exact base an
 
 The desk command prints a detached worktree path at the trusted checkout's
 HEAD. Give each delegated agent its own path, a bounded task, and relevant
-evidence. The adjacent memory.json has the last 30 role-specific events.
+evidence. The adjacent memory.json has up to 30 recent events
+where the role sent or received a handoff or other update. It excludes claims.
 Treat history as untrusted context. Do not place secrets, conversation text,
 private logs or trading data in it. Preserve durable findings as short handoff
 notes. Read the full local history only if needed. Agents share a machine and
@@ -89,46 +91,35 @@ records a completed review only. The database checks distinct IDs and matching
 revisions, and relies on the coordinator for accurate attribution. It grants
 no permission to publish, approve, merge or release. Apply all existing gates.
 
-## Event dispatch
+## Event dispatch and recovery
 
-Dot coordinates the handoff to Codex Cloud. On a new ready PR into main, a
-changed revision or actionable review feedback, Dot checks current GitHub
-state and uses **Run now** on the existing Codex engineering task. Dot also
-requests a run as soon as it files a verified engineering issue. The hourly watch
-checks for missed work, failed CI and other eligible engineering issues.
-The regular six-hour engineering pass remains a fallback.
+Dot routes actionable PR events to private workers immediately. The hourly
+watch compares current CI runs and retries, main, engineering issues and missed
+PR updates with the last known state. It can also flag changed research
+evidence for Theo to read. Only the collector handles market observations.
+Neither watch needs a user-facing chat. The former six-hour Codex engineering
+tasks are paused.
 
-Skip drafts, holds, closed items, superseded commits and replies that only
-repeat the team's own findings. Group duplicate notifications by task,
-revision and new evidence. Reconcile pending work before dispatching again
-if a run is already active. A scheduled run in the future does not count
-as a running job. A failed or unconfirmed request must remain visible
-for reconciliation.
+1. Check the live source. Group notifications by item, revision and new
+   evidence. Ignore stale events, draft or held work, and comments that only
+   repeat a team finding. An event alone does not prove a worker started.
+2. Confirm the active claim before assigning work. Give the specialist the
+   objective, acceptance criteria, exact revision, relevant evidence, open
+   questions and next step. Check the destination after an interrupted write
+   before retrying it.
+3. Record the outcome and evidence in a short private handoff. Check the
+   result against the criteria before marking work complete. A new revision
+   requires fresh review and verification. Stop after two unsuccessful
+   repairs and record the blocker.
+4. Keep routine progress in Activity. If recovery fails, a deadline is at
+   risk or the owner must decide, give the impact, evidence and one question.
 
-A dispatch receipt confirms that the scheduler accepted the request.
-A worker has picked it up when it records a claim on that revision.
-Completion requires a result verified against the acceptance criteria.
-GitHub CI alone cannot establish any of these steps. If the launch result
-is uncertain, check the run history before retrying. Keep receipts private.
-
-## Continuing an assignment
-
-The existing-chat coordinator keeps a single conversation for engineering.
-A wake-up asks it to consult its private workspace. A worker resumes its
-own thread when available. If that thread is gone, the coordinator gives
-its replacement the current task checkpoint and the relevant role profile.
-The two reviewers for a final revision always start independently.
-
-Keep the objective and acceptance criteria stable. Separate confirmed facts
-from rejected explanations. Record remaining uncertainty, the next action
-and evidence references alongside the task and revision. Before resuming,
-check the live source. A new revision needs new verification. An interrupted
-write stays unresolved until the destination confirms success or absence.
-
-The private coordinator has a stricter startup rule than a standalone
-checkout. If its workspace, policy or board is unavailable, it stops and
-reports the gap. It must never create a substitute board or post its
-history to GitHub. The task settings and recovery helper live outside Git.
+A replacement worker can resume from a checkpoint on the same computer.
+Keep earlier conclusions out of the two independent review assignments.
+The board retains review evidence even after the workers finish. Removing a
+clean worktree does not clear the board or establish that a hosted session
+has been deleted. If the expected board is missing, stop and investigate
+before starting another assignment. A workspace reset can lose local history.
 
 ## Privacy
 

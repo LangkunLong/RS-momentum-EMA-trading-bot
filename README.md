@@ -2,6 +2,8 @@
 
 An autonomous, continually adapting trading research system that learns from market observations, conducts controlled experiments, and improves both its trading strategies and its research methodology over time.
 
+[Research architecture](#target-system-architecture) · [Setup and offline checks](#setup-and-offline-checks) · [Dot engineering workspace](#dot-engineering-workspace)
+
 ## Project goal
 
 The ultimate objective is to operate on **newly arriving live market data**: identify changing market conditions, generate falsifiable hypotheses, evaluate candidate strategy changes, learn from both successes and failures, and improve the research process itself.
@@ -194,3 +196,83 @@ Use `prepare` to create a separate pre-audit prefix; see the [operating guide](d
 - `tests/`: synthetic fixtures and M1 evaluator, controller and dataset-builder tests.
 
 Git does not preserve external datasets or journals; their custody and backups must be verified separately. The frozen campaign source and historical tracked materials remain available in Git history.
+
+---
+
+## Dot engineering workspace
+
+Dot is the single point of contact for engineering. Dot coordinates five specialist
+roles on a separate cloud computer with its own copy of the public repository,
+Python environment and private task board. The team can work in the background
+without opening a chat. The trading system and the market collector run separately.
+
+### What starts work?
+
+| Trigger | What Dot checks |
+| --- | --- |
+| GitHub pull request event | When a PR into `main` becomes ready, changes commits or receives a review or comment, check the latest revision for work that needs attention. |
+| Hourly check | Look for missed work, changes to `main`, failed or retried automated checks, and new owner-created `[engineering]` issues. Read updates on [#174](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/174) and [#189](https://github.com/LangkunLong/RS-momentum-EMA-trading-bot/issues/189) without collecting data. |
+| Direct request | Give Dot the outcome and how to tell when it is done. Dot chooses the specialists needed. |
+
+The first two triggers are account automations. They check for changes and skip
+duplicates, drafts, holds and stale revisions. The hourly check can catch a missed
+event. Cloning this repository does not install the automations.
+
+### How the team works
+
+```mermaid
+flowchart TB
+    PR["GitHub PR event"] --> D
+    H["Hourly check"] --> D
+    U["Your request"] --> D
+    subgraph Cloud["Dot's private cloud workspace"]
+        D["Dot · Chief of Staff"] <--> B[("Private task board")]
+        D <--> J["Jenny · Operations"]
+        J <--> T["Theo · Design"]
+        J <--> A["Ada · Engineering"]
+        J <--> K["Kit · Lookups"]
+        J <--> V["Vera · Quality"]
+        V <--> R["Fresh diff reviewer"]
+        V <--> X["Fresh test verifier"]
+    end
+    D --> P["Private Activity"]
+    D <-->|"Authorized changes and check results"| G["GitHub · Issues, PRs and CI"]
+```
+
+| Role | Responsibility | What comes back to Dot |
+| --- | --- | --- |
+| **Dot** · Chief of Staff | Defines success, delegates, checks evidence and handles authorized GitHub writes. | A result in Activity or a question for the owner. |
+| **Jenny** · Operations Lead | Checks the queue, current commit, duplicates and blockers. | The next owner and a specific action. |
+| **Theo** · Research Architect | Reviews designs and existing study evidence. | Acceptance criteria and open questions. |
+| **Ada** · Software Engineer | Reproduces a problem offline and makes the smallest testable fix. | A patch and synthetic regression results. |
+| **Kit** · General Desk | Handles lookups and drafts. | Sources and a short answer. |
+| **Vera** · Quality Lead | Compares independent review and test results for the same base and head commits. | A pass, a reproducible defect or a missing check. |
+
+For example, if a PR changes a test, Jenny checks which commit is current.
+Vera requests two temporary workers. One inspects the diff. The other independently
+tests a trusted candidate with a case that should fail and a control that should
+pass. Neither sees the other's verdict. If Ada fixes a defect, the new commit
+needs both checks again. GitHub Actions runs its own tests separately.
+
+### What the team remembers
+
+- **Roles persist between assignments.** A fresh worker gets the role, objective,
+  relevant revision, acceptance criteria, evidence and next action. It can pick up
+  work without replaying the owner's chat or keeping six processes running.
+- **The private board connects assignments.** A local SQLite database records
+  owners, claims, decisions, handoffs and review evidence. Each role's worktree
+  has an adjacent `memory.json` with up to 30 recent events involving that role,
+  excluding claims. Workers share machine permissions.
+- **Review starts fresh.** The board retains verdicts and evidence for the reviewed
+  commits. New reviewers start without earlier conclusions. This does not guarantee
+  deletion of a temporary worker's session by the hosting platform.
+- **GitHub holds the public record.** Issues, patches, reviews and CI results
+  survive a workspace reset. Private board history can be lost. Dot and Codex Cloud
+  do not share a filesystem, board, chat history or credentials.
+
+Routine updates stay in **Activity**. Dot contacts the owner when recovery fails,
+a deadline is at risk or a decision is needed. Only eligible engineering changes
+can proceed through [review and release checks](docs/cloud-development.md#engineering-queue-and-releases).
+Those checks never authorize trades, market collection or changes to pinned trials.
+
+See the [board and handoff guide](docs/team.md) for claims, retries and recovery.
