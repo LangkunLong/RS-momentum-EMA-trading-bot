@@ -221,3 +221,23 @@ def test_unsafe_database_path(outer):
     with pytest.raises(ValueError):
         team.connect(folder)
     assert not (outer / "elsewhere").exists()
+
+
+def test_lease_expiry_while_waiting_on_writer(db, monkeypatch):
+    token = team.claim(db, PR, now=10)["claim"]
+    # Simulate waiting for a SQLite writer until the lease expires.
+    monkeypatch.setattr(team.time, "time", lambda: (11 if db.in_transaction else 9) + team.LEASE)
+    with pytest.raises(ValueError, match="stale claim"):
+        team.advance(db, PR, token, "renew", "no longer valid")
+
+
+def test_comment_before_dispatch_does_not_requeue_completed_review(db):
+    updated = {PR: (BASE, HEAD, "updated", False)}
+    team.sync(db, lambda: updated)
+    step(db, "review")
+    token = team.claim(db, PR)["claim"]
+    for kind in ("pr_reviewer", "independent_verifier"):
+        team.attest(db, PR, token, kind, kind, BASE, HEAD, "checked")
+    team.advance(db, PR, token, "pass", "complete")
+    team.sync(db, lambda: updated)
+    assert team.get(db, PR)["state"] == "Done"

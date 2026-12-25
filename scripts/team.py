@@ -129,7 +129,10 @@ def sync(db, source=discover):
                     if prev["stamp"] == stamp:
                         continue
                     if prev["state"] != "Done":
-                        # Preserve a live lease. Recheck comments before finishing.
+                        # The next dispatch reads current comments. Keep an in-flight
+                        # worker's unseen change pending for reconciliation.
+                        if not prev["claim"]:
+                            db.execute("UPDATE tasks SET stamp=? WHERE id=?", (stamp, key))
                         continue
             owner = "dot" if key.startswith("issue-") else "jenny"
             failures = prev["failures"] if prev and prev["state"] != "Closed" else 0
@@ -153,9 +156,10 @@ def get(db, key):
 
 
 def claim(db, key, now=None):
-    now = int(time.time()) if now is None else now
     token = uuid.uuid4().hex
     with db:
+        db.execute("BEGIN IMMEDIATE")
+        now = int(time.time()) if now is None else now
         change = db.execute(
             """
             UPDATE tasks SET claim=?,expires=?,state='Working'
@@ -203,11 +207,11 @@ def attest(db, key, token, kind, worker, base, head, evidence):
 
 def advance(db, key, token, action, note, now=None):
     """Only the current lease can hand work off. This ledger never authorizes promotion."""
-    now = int(time.time()) if now is None else now
     if not note.strip() or len(note) > 1200:
         raise ValueError("supply a short sanitized handoff or evidence reference")
     with db:
         db.execute("BEGIN IMMEDIATE")
+        now = int(time.time()) if now is None else now
         task = get(db, key)
         if not token or token != task["claim"] or task["expires"] <= now:
             raise ValueError("stale claim, refresh before continuing")
