@@ -75,3 +75,13 @@ CLI smoke tests. Inspect flakiness, step timings, lockfile drift, stale setup do
 and the most recent Wednesday maintenance report. Reproduce before proposing any
 change. Keep benchmark inputs fixed. When idle, report only actionable changes,
 failures or a requested summary. Never create extra schedules.
+
+## Private coordination in the designated Cloud workspace
+
+If `/workspace/.rsi-team/team.sqlite` exists, use the trusted main version of
+`python -m scripts.team sync` before dispatch. Follow [the board procedure](../../../docs/team.md)
+for claims, role worktrees, handoffs and two separate attestations. Claim before
+doing work and renew before side effects. Sync and recheck live eligibility before
+publication. A lost claim means stop. If the board exists but sync fails, stop
+writes until reconciled. Never copy history or claims outside this workspace.
+Elsewhere use the GitHub procedure above without importing or creating private state.
