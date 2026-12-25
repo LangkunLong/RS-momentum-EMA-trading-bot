@@ -1,0 +1,374 @@
+{
+  "schema": "learning-scorecard/v0.1",
+  "identity": {
+    "repo": "LangkunLong/RSI-Bot",
+    "repo_id": 895336219,
+    "kind": null,
+    "source_commit": null,
+    "source": null,
+    "strategy_profile": null,
+    "grammar": null,
+    "researcher": null,
+    "task": null,
+    "draw": null,
+    "window": [
+      null,
+      null
+    ],
+    "request_sha256": null,
+    "context_sha256": null,
+    "trial_sha256": null,
+    "response_sha256": null,
+    "observation_sha256": null
+  },
+  "design": {
+    "model_route": null,
+    "parser": null,
+    "neutral_renderer": null,
+    "budget": {
+      "offered_slots": null,
+      "model_calls": null,
+      "tokens": null,
+      "executed_backtests": null,
+      "cost": null,
+      "cost_unit": null
+    },
+    "grammar_values": {
+      "breakout_sessions": [
+        10,
+        20,
+        30,
+        40,
+        50,
+        60
+      ],
+      "volume_multiplier": [
+        1,
+        1.25,
+        1.5,
+        1.75,
+        2
+      ],
+      "exit_sessions": [
+        5,
+        10,
+        20
+      ]
+    },
+    "allowed_parents": [],
+    "parent_settings": {},
+    "endpoint": {
+      "id": null,
+      "source_sha256": null,
+      "custodian_id": null,
+      "registered_at": null,
+      "acceptable_choices": []
+    }
+  },
+  "phases": {
+    "captured_at": null,
+    "settled_at": null,
+    "verified_six_at": null,
+    "follow_up_at": null,
+    "next_window_starts_at": null
+  },
+  "registration": {
+    "prediction_at": null,
+    "predecessor_request_sha256": null,
+    "predecessor_context_sha256": null,
+    "hypothesis": {
+      "metric": null,
+      "unit": null,
+      "direction": null,
+      "minimum": null
+    },
+    "comparison_parent": null,
+    "actual_edit": {
+      "field": null,
+      "from": null,
+      "to": null
+    },
+    "policies": {
+      "p0": null,
+      "candidate": null,
+      "seeded": null
+    },
+    "scenarios": {
+      "base": null,
+      "stress": null
+    },
+    "minimum_closed_trades": 1,
+    "scope_status": "unknown",
+    "scope_reason": "Not verified yet.",
+    "cost_unit": null,
+    "receipt_links": {
+      "p0:base": {
+        "receipt_id": null,
+        "source_event_id": null,
+        "result_sha256": null
+      },
+      "p0:stress": {
+        "receipt_id": null,
+        "source_event_id": null,
+        "result_sha256": null
+      },
+      "candidate:base": {
+        "receipt_id": null,
+        "source_event_id": null,
+        "result_sha256": null
+      },
+      "candidate:stress": {
+        "receipt_id": null,
+        "source_event_id": null,
+        "result_sha256": null
+      },
+      "seeded:base": {
+        "receipt_id": null,
+        "source_event_id": null,
+        "result_sha256": null
+      },
+      "seeded:stress": {
+        "receipt_id": null,
+        "source_event_id": null,
+        "result_sha256": null
+      }
+    },
+    "seeded_search_seed": null,
+    "receipt_verification": {
+      "verifier_id": null,
+      "manifest_ref": null,
+      "manifest_sha256": null,
+      "evidence_id": null
+    }
+  },
+  "receipts": [
+    {
+      "arm": "p0",
+      "scenario": "base",
+      "policy_sha256": null,
+      "scenario_sha256": null,
+      "scope": {
+        "source": null,
+        "source_commit": null,
+        "strategy_profile": null,
+        "grammar": null,
+        "task": null,
+        "draw": null,
+        "window": [
+          null,
+          null
+        ],
+        "trial_sha256": null,
+        "observation_sha256": null,
+        "kind": null
+      },
+      "verification": "pending",
+      "coverage": "uncertain",
+      "receipt_id": null,
+      "source_event_id": null,
+      "result_sha256": null,
+      "metrics": {
+        "cagr": null,
+        "max_drawdown": null,
+        "closed_trades": null,
+        "total_return": null,
+        "cost": null
+      }
+    },
+    {
+      "arm": "p0",
+      "scenario": "stress",
+      "policy_sha256": null,
+      "scenario_sha256": null,
+      "scope": {
+        "source": null,
+        "source_commit": null,
+        "strategy_profile": null,
+        "grammar": null,
+        "task": null,
+        "draw": null,
+        "window": [
+          null,
+          null
+        ],
+        "trial_sha256": null,
+        "observation_sha256": null,
+        "kind": null
+      },
+      "verification": "pending",
+      "coverage": "uncertain",
+      "receipt_id": null,
+      "source_event_id": null,
+      "result_sha256": null,
+      "metrics": {
+        "cagr": null,
+        "max_drawdown": null,
+        "closed_trades": null,
+        "total_return": null,
+        "cost": null
+      }
+    },
+    {
+      "arm": "candidate",
+      "scenario": "base",
+      "policy_sha256": null,
+      "scenario_sha256": null,
+      "scope": {
+        "source": null,
+        "source_commit": null,
+        "strategy_profile": null,
+        "grammar": null,
+        "task": null,
+        "draw": null,
+        "window": [
+          null,
+          null
+        ],
+        "trial_sha256": null,
+        "observation_sha256": null,
+        "kind": null
+      },
+      "verification": "pending",
+      "coverage": "uncertain",
+      "receipt_id": null,
+      "source_event_id": null,
+      "result_sha256": null,
+      "metrics": {
+        "cagr": null,
+        "max_drawdown": null,
+        "closed_trades": null,
+        "total_return": null,
+        "cost": null
+      }
+    },
+    {
+      "arm": "candidate",
+      "scenario": "stress",
+      "policy_sha256": null,
+      "scenario_sha256": null,
+      "scope": {
+        "source": null,
+        "source_commit": null,
+        "strategy_profile": null,
+        "grammar": null,
+        "task": null,
+        "draw": null,
+        "window": [
+          null,
+          null
+        ],
+        "trial_sha256": null,
+        "observation_sha256": null,
+        "kind": null
+      },
+      "verification": "pending",
+      "coverage": "uncertain",
+      "receipt_id": null,
+      "source_event_id": null,
+      "result_sha256": null,
+      "metrics": {
+        "cagr": null,
+        "max_drawdown": null,
+        "closed_trades": null,
+        "total_return": null,
+        "cost": null
+      }
+    },
+    {
+      "arm": "seeded",
+      "scenario": "base",
+      "policy_sha256": null,
+      "scenario_sha256": null,
+      "scope": {
+        "source": null,
+        "source_commit": null,
+        "strategy_profile": null,
+        "grammar": null,
+        "task": null,
+        "draw": null,
+        "window": [
+          null,
+          null
+        ],
+        "trial_sha256": null,
+        "observation_sha256": null,
+        "kind": null
+      },
+      "verification": "pending",
+      "coverage": "uncertain",
+      "receipt_id": null,
+      "source_event_id": null,
+      "result_sha256": null,
+      "metrics": {
+        "cagr": null,
+        "max_drawdown": null,
+        "closed_trades": null,
+        "total_return": null,
+        "cost": null
+      }
+    },
+    {
+      "arm": "seeded",
+      "scenario": "stress",
+      "policy_sha256": null,
+      "scenario_sha256": null,
+      "scope": {
+        "source": null,
+        "source_commit": null,
+        "strategy_profile": null,
+        "grammar": null,
+        "task": null,
+        "draw": null,
+        "window": [
+          null,
+          null
+        ],
+        "trial_sha256": null,
+        "observation_sha256": null,
+        "kind": null
+      },
+      "verification": "pending",
+      "coverage": "uncertain",
+      "receipt_id": null,
+      "source_event_id": null,
+      "result_sha256": null,
+      "metrics": {
+        "cagr": null,
+        "max_drawdown": null,
+        "closed_trades": null,
+        "total_return": null,
+        "cost": null
+      }
+    }
+  ],
+  "exposure": {
+    "arm": null,
+    "prior_id": null,
+    "available_ids": [],
+    "shown_ids": [],
+    "cited_ids": [],
+    "evidence_frozen_at": null,
+    "surface_cues": []
+  },
+  "decision": {
+    "decided_at": null,
+    "proposed": null,
+    "actual": null,
+    "execution_ref": null,
+    "is_repeat": null,
+    "evidence_statement": null,
+    "claim": null,
+    "prediction": null
+  },
+  "semantic_review": null,
+  "resource_use": {
+    "used_slots": null,
+    "repeats": null,
+    "model_calls": null,
+    "tokens": null,
+    "executed_backtests": null,
+    "cached_backtests": null,
+    "cost": null,
+    "cost_unit": null
+  }
+}

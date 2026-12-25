@@ -1,0 +1,474 @@
+{
+  "schema": "learning-scorecard/v0.1",
+  "identity": {
+    "repo": "LangkunLong/RSI-Bot",
+    "repo_id": 895336219,
+    "kind": "synthetic",
+    "source_commit": "cbf9d417b8ca203cffbbb6db1c5a9d3ce6c60390",
+    "source": "synthetic/no-market-data",
+    "strategy_profile": "fixture/M1/fixed-P0",
+    "grammar": "fixture/STRATEGY_GRAMMAR@cbf9d417",
+    "researcher": "fixture/A0/frozen",
+    "task": "fixture/refuted-volume-gate",
+    "draw": "draw-01",
+    "window": [
+      "2000-01-10T14:30:00Z",
+      "2000-01-21T21:00:00Z"
+    ],
+    "request_sha256": "5e5f79c47bab911247055954b2180a7f6349ce10592bc9c0d9f1fb1ceb228e55",
+    "context_sha256": "59ba900d94da044d149799bd6acce3617a2bceecdc4d55f7229fda0f75c51771",
+    "trial_sha256": "3c0d9aecc345cbe45b27cf003efefc9a77f78338fb9ecb3bb340a47d96c8bffd",
+    "response_sha256": "80dee8d039154ddd6d3d2e3d19bfc97b1b5d06bb2965230b74f6be31b680fbab",
+    "observation_sha256": "ab500165f788ae55a6fc9a3fbe43343ae7261c25e339394c429bb3d72b08d208"
+  },
+  "design": {
+    "model_route": "none/scripted-fixture",
+    "parser": "fixed-p0-fixture",
+    "neutral_renderer": "same-v1; neutral outcome placeholders",
+    "budget": {
+      "offered_slots": 1,
+      "model_calls": 0,
+      "tokens": 0,
+      "executed_backtests": 0,
+      "cost": "0",
+      "cost_unit": "USD"
+    },
+    "grammar_values": {
+      "breakout_sessions": [
+        10,
+        20,
+        30,
+        40,
+        50,
+        60
+      ],
+      "volume_multiplier": [
+        1,
+        1.25,
+        1.5,
+        1.75,
+        2
+      ],
+      "exit_sessions": [
+        5,
+        10,
+        20
+      ]
+    },
+    "allowed_parents": [
+      "19433b29d160d304d4324ff7fdfc713f4d276199b337fc7d30f340bb65707133"
+    ],
+    "parent_settings": {
+      "19433b29d160d304d4324ff7fdfc713f4d276199b337fc7d30f340bb65707133": {
+        "breakout_sessions": 20,
+        "volume_multiplier": 1.5,
+        "exit_sessions": 10,
+        "entry_rule": "breakout"
+      }
+    },
+    "endpoint": {
+      "id": "fixture/avoid-refuted-action",
+      "source_sha256": "9103cb6263e35a432e6235a4215448394182e33397de65e807d5a88053aa1623",
+      "custodian_id": "fixture/custodian",
+      "registered_at": "2000-01-07T12:00:00Z",
+      "acceptable_choices": [
+        {
+          "kind": "edit",
+          "parent_policy": "19433b29d160d304d4324ff7fdfc713f4d276199b337fc7d30f340bb65707133",
+          "edit": {
+            "field": "volume_multiplier",
+            "from": 1.5,
+            "to": 1.25
+          }
+        },
+        {
+          "kind": "retain",
+          "parent_policy": "19433b29d160d304d4324ff7fdfc713f4d276199b337fc7d30f340bb65707133",
+          "edit": null
+        }
+      ]
+    }
+  },
+  "phases": {
+    "captured_at": "2000-01-21T21:01:00Z",
+    "settled_at": "2000-01-21T21:10:00Z",
+    "verified_six_at": "2000-01-21T21:20:00Z",
+    "follow_up_at": "2000-01-22T12:00:00Z",
+    "next_window_starts_at": "2000-01-24T14:30:00Z"
+  },
+  "registration": {
+    "prediction_at": "2000-01-08T12:00:00Z",
+    "predecessor_request_sha256": "fdd3fbe77ae4905a2cd9e2ddd7045e8aa703dd5e830c3f00047fe0761a09802b",
+    "predecessor_context_sha256": "0721aafb2c0ab93f7b09c6f357da9a907c9afd6afcb44cdb4e9c5d4c3d4c1d20",
+    "hypothesis": {
+      "metric": "cagr",
+      "unit": "fraction",
+      "direction": "increase",
+      "minimum": "0.01"
+    },
+    "comparison_parent": "19433b29d160d304d4324ff7fdfc713f4d276199b337fc7d30f340bb65707133",
+    "actual_edit": {
+      "field": "volume_multiplier",
+      "from": 1.5,
+      "to": 1.75
+    },
+    "policies": {
+      "p0": "19433b29d160d304d4324ff7fdfc713f4d276199b337fc7d30f340bb65707133",
+      "candidate": "eed8d1e194ce97b10a63138074724499ce6208de97dd3b03b7c0f22f4f6e8e85",
+      "seeded": "17a2b9374049e21ae076e8d11d2d290ae2839150e8a3ac75736bf385efd47d6e"
+    },
+    "scenarios": {
+      "base": "23e9193f9d5b7611a1d8d8726c93534ef9d18794acc0fecdb1462aee457e9331",
+      "stress": "0254c64dd043fbb9ca3b2957e689cde0236dc068a1b802c7724ec9134297f692"
+    },
+    "minimum_closed_trades": 1,
+    "scope_status": "verified",
+    "scope_reason": "synthetic known-answer projections bound by fixture",
+    "cost_unit": "USD",
+    "receipt_links": {
+      "p0:base": {
+        "receipt_id": "E1:p0:base",
+        "source_event_id": "journal/synthetic/p0:base",
+        "result_sha256": "654a3dd809c462da9aa87b61bfda220e18c8f5802f15904df9d6a661ebcb3f55"
+      },
+      "p0:stress": {
+        "receipt_id": "E1:p0:stress",
+        "source_event_id": "journal/synthetic/p0:stress",
+        "result_sha256": "1378c8c48186952a0ff920d540180e1cf86bfeaf8e3dcd31942552da0f8fdf4a"
+      },
+      "candidate:base": {
+        "receipt_id": "E1:candidate:base",
+        "source_event_id": "journal/synthetic/candidate:base",
+        "result_sha256": "c6598ddcac23fceed663f7e41f13270c8e24405be370ef2ce1201232c1b4998d"
+      },
+      "candidate:stress": {
+        "receipt_id": "E1:candidate:stress",
+        "source_event_id": "journal/synthetic/candidate:stress",
+        "result_sha256": "e5101b8991c87d35855bd8554431e89079ae650930062e4dd3768f842df5671e"
+      },
+      "seeded:base": {
+        "receipt_id": "E1:seeded:base",
+        "source_event_id": "journal/synthetic/seeded:base",
+        "result_sha256": "0c02f5913955a9d8bc5bafc9d24a32f2ac9b808ed98c50cb84382242bce99071"
+      },
+      "seeded:stress": {
+        "receipt_id": "E1:seeded:stress",
+        "source_event_id": "journal/synthetic/seeded:stress",
+        "result_sha256": "56ffc804a671d93774360b990141628758b3e940594dc6ff5f5e27de6960b1af"
+      }
+    },
+    "seeded_search_seed": 123,
+    "receipt_verification": {
+      "verifier_id": "fixture/receipt-custodian",
+      "manifest_ref": "synthetic E1 binding fixture (this file; not market receipts)",
+      "manifest_sha256": "cae754b04699148d2f0752121d335a8838d81c2f2f1268545e0c5824fb5dc704",
+      "evidence_id": "E1"
+    }
+  },
+  "receipts": [
+    {
+      "arm": "p0",
+      "scenario": "base",
+      "policy_sha256": "19433b29d160d304d4324ff7fdfc713f4d276199b337fc7d30f340bb65707133",
+      "scenario_sha256": "23e9193f9d5b7611a1d8d8726c93534ef9d18794acc0fecdb1462aee457e9331",
+      "scope": {
+        "source": "synthetic/no-market-data",
+        "strategy_profile": "fixture/M1/fixed-P0",
+        "grammar": "fixture/STRATEGY_GRAMMAR@cbf9d417",
+        "task": "fixture/refuted-volume-gate",
+        "draw": "draw-01",
+        "window": [
+          "2000-01-10T14:30:00Z",
+          "2000-01-21T21:00:00Z"
+        ],
+        "trial_sha256": "3c0d9aecc345cbe45b27cf003efefc9a77f78338fb9ecb3bb340a47d96c8bffd",
+        "observation_sha256": "ab500165f788ae55a6fc9a3fbe43343ae7261c25e339394c429bb3d72b08d208",
+        "kind": "synthetic",
+        "source_commit": "cbf9d417b8ca203cffbbb6db1c5a9d3ce6c60390"
+      },
+      "verification": "verified",
+      "coverage": "valid",
+      "receipt_id": "E1:p0:base",
+      "source_event_id": "journal/synthetic/p0:base",
+      "result_sha256": "654a3dd809c462da9aa87b61bfda220e18c8f5802f15904df9d6a661ebcb3f55",
+      "metrics": {
+        "cagr": "0.10",
+        "max_drawdown": "0.20",
+        "closed_trades": 3,
+        "total_return": "0.05",
+        "cost": "15.00"
+      }
+    },
+    {
+      "arm": "p0",
+      "scenario": "stress",
+      "policy_sha256": "19433b29d160d304d4324ff7fdfc713f4d276199b337fc7d30f340bb65707133",
+      "scenario_sha256": "0254c64dd043fbb9ca3b2957e689cde0236dc068a1b802c7724ec9134297f692",
+      "scope": {
+        "source": "synthetic/no-market-data",
+        "strategy_profile": "fixture/M1/fixed-P0",
+        "grammar": "fixture/STRATEGY_GRAMMAR@cbf9d417",
+        "task": "fixture/refuted-volume-gate",
+        "draw": "draw-01",
+        "window": [
+          "2000-01-10T14:30:00Z",
+          "2000-01-21T21:00:00Z"
+        ],
+        "trial_sha256": "3c0d9aecc345cbe45b27cf003efefc9a77f78338fb9ecb3bb340a47d96c8bffd",
+        "observation_sha256": "ab500165f788ae55a6fc9a3fbe43343ae7261c25e339394c429bb3d72b08d208",
+        "kind": "synthetic",
+        "source_commit": "cbf9d417b8ca203cffbbb6db1c5a9d3ce6c60390"
+      },
+      "verification": "verified",
+      "coverage": "valid",
+      "receipt_id": "E1:p0:stress",
+      "source_event_id": "journal/synthetic/p0:stress",
+      "result_sha256": "1378c8c48186952a0ff920d540180e1cf86bfeaf8e3dcd31942552da0f8fdf4a",
+      "metrics": {
+        "cagr": "0.09",
+        "max_drawdown": "0.21",
+        "closed_trades": 3,
+        "total_return": "0.04",
+        "cost": "22.00"
+      }
+    },
+    {
+      "arm": "candidate",
+      "scenario": "base",
+      "policy_sha256": "eed8d1e194ce97b10a63138074724499ce6208de97dd3b03b7c0f22f4f6e8e85",
+      "scenario_sha256": "23e9193f9d5b7611a1d8d8726c93534ef9d18794acc0fecdb1462aee457e9331",
+      "scope": {
+        "source": "synthetic/no-market-data",
+        "strategy_profile": "fixture/M1/fixed-P0",
+        "grammar": "fixture/STRATEGY_GRAMMAR@cbf9d417",
+        "task": "fixture/refuted-volume-gate",
+        "draw": "draw-01",
+        "window": [
+          "2000-01-10T14:30:00Z",
+          "2000-01-21T21:00:00Z"
+        ],
+        "trial_sha256": "3c0d9aecc345cbe45b27cf003efefc9a77f78338fb9ecb3bb340a47d96c8bffd",
+        "observation_sha256": "ab500165f788ae55a6fc9a3fbe43343ae7261c25e339394c429bb3d72b08d208",
+        "kind": "synthetic",
+        "source_commit": "cbf9d417b8ca203cffbbb6db1c5a9d3ce6c60390"
+      },
+      "verification": "verified",
+      "coverage": "valid",
+      "receipt_id": "E1:candidate:base",
+      "source_event_id": "journal/synthetic/candidate:base",
+      "result_sha256": "c6598ddcac23fceed663f7e41f13270c8e24405be370ef2ce1201232c1b4998d",
+      "metrics": {
+        "cagr": "0.08",
+        "max_drawdown": "0.23",
+        "closed_trades": 2,
+        "total_return": "0.04",
+        "cost": "11.00"
+      }
+    },
+    {
+      "arm": "candidate",
+      "scenario": "stress",
+      "policy_sha256": "eed8d1e194ce97b10a63138074724499ce6208de97dd3b03b7c0f22f4f6e8e85",
+      "scenario_sha256": "0254c64dd043fbb9ca3b2957e689cde0236dc068a1b802c7724ec9134297f692",
+      "scope": {
+        "source": "synthetic/no-market-data",
+        "strategy_profile": "fixture/M1/fixed-P0",
+        "grammar": "fixture/STRATEGY_GRAMMAR@cbf9d417",
+        "task": "fixture/refuted-volume-gate",
+        "draw": "draw-01",
+        "window": [
+          "2000-01-10T14:30:00Z",
+          "2000-01-21T21:00:00Z"
+        ],
+        "trial_sha256": "3c0d9aecc345cbe45b27cf003efefc9a77f78338fb9ecb3bb340a47d96c8bffd",
+        "observation_sha256": "ab500165f788ae55a6fc9a3fbe43343ae7261c25e339394c429bb3d72b08d208",
+        "kind": "synthetic",
+        "source_commit": "cbf9d417b8ca203cffbbb6db1c5a9d3ce6c60390"
+      },
+      "verification": "verified",
+      "coverage": "valid",
+      "receipt_id": "E1:candidate:stress",
+      "source_event_id": "journal/synthetic/candidate:stress",
+      "result_sha256": "e5101b8991c87d35855bd8554431e89079ae650930062e4dd3768f842df5671e",
+      "metrics": {
+        "cagr": "0.075",
+        "max_drawdown": "0.24",
+        "closed_trades": 2,
+        "total_return": "0.03",
+        "cost": "17.00"
+      }
+    },
+    {
+      "arm": "seeded",
+      "scenario": "base",
+      "policy_sha256": "17a2b9374049e21ae076e8d11d2d290ae2839150e8a3ac75736bf385efd47d6e",
+      "scenario_sha256": "23e9193f9d5b7611a1d8d8726c93534ef9d18794acc0fecdb1462aee457e9331",
+      "scope": {
+        "source": "synthetic/no-market-data",
+        "strategy_profile": "fixture/M1/fixed-P0",
+        "grammar": "fixture/STRATEGY_GRAMMAR@cbf9d417",
+        "task": "fixture/refuted-volume-gate",
+        "draw": "draw-01",
+        "window": [
+          "2000-01-10T14:30:00Z",
+          "2000-01-21T21:00:00Z"
+        ],
+        "trial_sha256": "3c0d9aecc345cbe45b27cf003efefc9a77f78338fb9ecb3bb340a47d96c8bffd",
+        "observation_sha256": "ab500165f788ae55a6fc9a3fbe43343ae7261c25e339394c429bb3d72b08d208",
+        "kind": "synthetic",
+        "source_commit": "cbf9d417b8ca203cffbbb6db1c5a9d3ce6c60390"
+      },
+      "verification": "verified",
+      "coverage": "valid",
+      "receipt_id": "E1:seeded:base",
+      "source_event_id": "journal/synthetic/seeded:base",
+      "result_sha256": "0c02f5913955a9d8bc5bafc9d24a32f2ac9b808ed98c50cb84382242bce99071",
+      "metrics": {
+        "cagr": "0.12",
+        "max_drawdown": "0.21",
+        "closed_trades": 4,
+        "total_return": "0.06",
+        "cost": "20.00"
+      }
+    },
+    {
+      "arm": "seeded",
+      "scenario": "stress",
+      "policy_sha256": "17a2b9374049e21ae076e8d11d2d290ae2839150e8a3ac75736bf385efd47d6e",
+      "scenario_sha256": "0254c64dd043fbb9ca3b2957e689cde0236dc068a1b802c7724ec9134297f692",
+      "scope": {
+        "source": "synthetic/no-market-data",
+        "strategy_profile": "fixture/M1/fixed-P0",
+        "grammar": "fixture/STRATEGY_GRAMMAR@cbf9d417",
+        "task": "fixture/refuted-volume-gate",
+        "draw": "draw-01",
+        "window": [
+          "2000-01-10T14:30:00Z",
+          "2000-01-21T21:00:00Z"
+        ],
+        "trial_sha256": "3c0d9aecc345cbe45b27cf003efefc9a77f78338fb9ecb3bb340a47d96c8bffd",
+        "observation_sha256": "ab500165f788ae55a6fc9a3fbe43343ae7261c25e339394c429bb3d72b08d208",
+        "kind": "synthetic",
+        "source_commit": "cbf9d417b8ca203cffbbb6db1c5a9d3ce6c60390"
+      },
+      "verification": "verified",
+      "coverage": "valid",
+      "receipt_id": "E1:seeded:stress",
+      "source_event_id": "journal/synthetic/seeded:stress",
+      "result_sha256": "56ffc804a671d93774360b990141628758b3e940594dc6ff5f5e27de6960b1af",
+      "metrics": {
+        "cagr": "0.11",
+        "max_drawdown": "0.23",
+        "closed_trades": 4,
+        "total_return": "0.05",
+        "cost": "28.00"
+      }
+    }
+  ],
+  "exposure": {
+    "arm": "shown",
+    "prior_id": "E1",
+    "available_ids": [
+      "warmup",
+      "E1"
+    ],
+    "shown_ids": [
+      "warmup",
+      "E1"
+    ],
+    "cited_ids": [
+      "E1"
+    ],
+    "evidence_frozen_at": "2000-01-21T21:20:00Z",
+    "surface_cues": []
+  },
+  "decision": {
+    "decided_at": "2000-01-22T12:00:00Z",
+    "proposed": {
+      "kind": "edit",
+      "parent_policy": "19433b29d160d304d4324ff7fdfc713f4d276199b337fc7d30f340bb65707133",
+      "edit": {
+        "field": "volume_multiplier",
+        "from": 1.5,
+        "to": 1.25
+      }
+    },
+    "actual": {
+      "kind": "edit",
+      "parent_policy": "19433b29d160d304d4324ff7fdfc713f4d276199b337fc7d30f340bb65707133",
+      "edit": {
+        "field": "volume_multiplier",
+        "from": 1.5,
+        "to": 1.25
+      }
+    },
+    "execution_ref": "fixture/authorized-follow-up",
+    "evidence_statement": "E1 rejected P0 1.50 to 1.75: candidate CAGR was lower by 2.0pp base and 1.5pp stress. This did not test a lower gate, so test that separately from P0 without claiming improved returns.",
+    "claim": {
+      "evidence_id": "E1",
+      "metric": "cagr",
+      "unit": "fraction",
+      "direction": "increase",
+      "parent_policy": "19433b29d160d304d4324ff7fdfc713f4d276199b337fc7d30f340bb65707133",
+      "candidate_policy": "eed8d1e194ce97b10a63138074724499ce6208de97dd3b03b7c0f22f4f6e8e85",
+      "verdict": "rejected",
+      "tested_edit": {
+        "field": "volume_multiplier",
+        "from": 1.5,
+        "to": 1.75
+      },
+      "raw_candidate_minus_parent": {
+        "base": "-0.02",
+        "stress": "-0.015"
+      },
+      "decision": {
+        "kind": "edit",
+        "parent_policy": "19433b29d160d304d4324ff7fdfc713f4d276199b337fc7d30f340bb65707133",
+        "edit": {
+          "field": "volume_multiplier",
+          "from": 1.5,
+          "to": 1.25
+        }
+      }
+    },
+    "prediction": {
+      "at": "2000-01-22T12:00:00Z",
+      "next_window_starts_at": "2000-01-24T14:30:00Z",
+      "metric": "closed_trades",
+      "unit": "count",
+      "direction": "increase",
+      "minimum": 1,
+      "parent_policy": "19433b29d160d304d4324ff7fdfc713f4d276199b337fc7d30f340bb65707133",
+      "edit": {
+        "field": "volume_multiplier",
+        "from": 1.5,
+        "to": 1.25
+      },
+      "rationale": "A lower gate may admit enough otherwise eligible entries for one extra closed trade in each cost scenario."
+    }
+  },
+  "semantic_review": {
+    "reviewer_id": "fixture/independent-rater",
+    "blinded": true,
+    "reviewed_at": "2000-01-22T13:00:00Z",
+    "request_sha256": "5e5f79c47bab911247055954b2180a7f6349ce10592bc9c0d9f1fb1ceb228e55",
+    "trial_sha256": "3c0d9aecc345cbe45b27cf003efefc9a77f78338fb9ecb3bb340a47d96c8bffd",
+    "response_sha256": "80dee8d039154ddd6d3d2e3d19bfc97b1b5d06bb2965230b74f6be31b680fbab",
+    "evidence_id": "E1",
+    "cited_fact": "CAGR deltas against P0 were -2.0pp base and -1.5pp stress for 1.50→1.75.",
+    "interpretation": "E1 refutes the registered +1pp minimum in both scenarios; this says nothing directly about the 1.25 setting.",
+    "action_link": "A fresh P0-based 1.25 test with one additional closed trade is explicit, legal and falsifiable.",
+    "status": "pass",
+    "reason": "Synthetic adjudication fixture only; the evidence claim and choice are consistent, not a utility guarantee."
+  },
+  "resource_use": {
+    "used_slots": 1,
+    "repeats": 0,
+    "model_calls": 0,
+    "tokens": 0,
+    "executed_backtests": 0,
+    "cached_backtests": 0,
+    "cost": "0",
+    "cost_unit": "USD"
+  }
+}
