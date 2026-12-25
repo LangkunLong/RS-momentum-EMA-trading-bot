@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 HOME = Path("/workspace/.rsi-team")
-REPO = "LangkunLong/RS-momentum-EMA-trading-bot"
+REPO = "LangkunLong/RSI-Bot"
 ROLES = ("dot", "jenny", "theo", "ada", "vera", "kit")
 LEASE = 3600
 STEPS = {

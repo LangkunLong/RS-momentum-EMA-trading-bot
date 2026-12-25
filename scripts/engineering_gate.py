@@ -7,7 +7,7 @@ import json
 import re
 import subprocess
 
-REPO = "LangkunLong/RS-momentum-EMA-trading-bot"
+REPO = "LangkunLong/RSI-Bot"
 JOBS = {
     name
     for version in ("3.11", "3.13")
