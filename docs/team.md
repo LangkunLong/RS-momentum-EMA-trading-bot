@@ -105,10 +105,11 @@ if a run is already active. A scheduled run in the future does not count
 as a running job. A failed or unconfirmed request must remain visible
 for reconciliation.
 
-To verify a handoff, match the GitHub event and revision to a new run or
-an active worker that picked up the change. A notification or CI run alone
-only confirms that GitHub saw the change. If the launch result is uncertain,
-check the run history before retrying. Keep receipts private.
+A dispatch receipt confirms that the scheduler accepted the request.
+A worker has picked it up when it records a claim on that revision.
+Completion requires a result verified against the acceptance criteria.
+GitHub CI alone cannot establish any of these steps. If the launch result
+is uncertain, check the run history before retrying. Keep receipts private.
 
 ## Continuing an assignment
 
