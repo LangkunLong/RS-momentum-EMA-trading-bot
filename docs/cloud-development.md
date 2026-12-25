@@ -79,3 +79,5 @@ keep the previous release, inspect the new checks and deploy the newer verified
 commit when eligible. To roll back locally, verify the old revision and repoint
 `current` to its retained source directory. Use a reviewed revert PR to roll
 back main. Never force-push the release ref.
+
+The [private coordination guide](team.md) covers workspace-local memory, separate checkouts and handoffs.
