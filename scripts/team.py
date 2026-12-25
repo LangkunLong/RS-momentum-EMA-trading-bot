@@ -55,6 +55,8 @@ def connect(home=HOME):
             claim TEXT, kind TEXT, worker TEXT, base TEXT, head TEXT, evidence TEXT,
             PRIMARY KEY(claim,kind), UNIQUE(claim,worker)
         );
+        CREATE TABLE IF NOT EXISTS blocks (task TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS reviews (seq INTEGER PRIMARY KEY, claim TEXT UNIQUE);
         CREATE TABLE IF NOT EXISTS snapshots (id INTEGER PRIMARY KEY, generation INTEGER);
         INSERT OR IGNORE INTO snapshots VALUES (1,0);
     """)
@@ -62,7 +64,7 @@ def connect(home=HOME):
 
 
 def record(db, task, action, recipient, note=""):
-    db.execute(
+    return db.execute(
         "INSERT INTO history(at,task,base,head,role,action,recipient,note) VALUES(?,?,?,?,?,?,?,?)",
         (int(time.time()), task["id"], task["base"], task["head"], task["owner"], action, recipient, note),
     )
@@ -122,6 +124,9 @@ def sync(db, source=discover):
             if not re.fullmatch(r"(issue|pr|ci)-[1-9]\d*", key) or not all(SHA.fullmatch(s) for s in (base, head)):
                 raise ValueError("invalid revision or task")
             prev = old.pop(key, None)
+            if prev and key.startswith("issue-") and prev["state"] == "Done" and prev["stamp"] == stamp and not hold:
+                # Unrelated main commits do not reopen resolved intake.
+                continue
             if prev and (prev["base"], prev["head"]) == (base, head):
                 if prev["state"] == "Held" and hold:
                     continue
@@ -136,12 +141,13 @@ def sync(db, source=discover):
                         continue
             owner = "dot" if key.startswith("issue-") else "jenny"
             failures = prev["failures"] if prev and prev["state"] != "Closed" else 0
-            state = "Held" if hold else "Blocked" if failures >= 2 else "Todo"
+            blocked = db.execute("SELECT 1 FROM blocks WHERE task=?", (key,)).fetchone()
+            state = "Held" if hold else "Blocked" if blocked or failures >= 2 else "Todo"
             db.execute(
                 "INSERT OR REPLACE INTO tasks(id,base,head,stamp,owner,state,failures) VALUES(?,?,?,?,?,?,?)",
                 (key, base, head, stamp, owner, state, failures),
             )
-            record(db, get(db, key), "hold" if hold else "queued", owner)
+            record(db, get(db, key), {"Held": "hold", "Blocked": "blocked", "Todo": "queued"}[state], owner)
         for key, task in old.items():
             if task["state"] != "Closed":
                 db.execute("UPDATE tasks SET state='Closed',claim=NULL,expires=0 WHERE id=?", (key,))
@@ -184,6 +190,7 @@ def resume(db, key, reason):
         if task["state"] != "Blocked":
             raise ValueError("only blocked tasks can be resumed")
         db.execute("UPDATE tasks SET state='Todo',owner='jenny',failures=0 WHERE id=?", (key,))
+        db.execute("DELETE FROM blocks WHERE task=?", (key,))
         record(db, task, "resumed", "jenny", reason)
 
 
@@ -246,7 +253,11 @@ def advance(db, key, token, action, note, now=None):
             "UPDATE tasks SET owner=?,state=?,claim=NULL,expires=0,failures=? WHERE id=?",
             (target, state, failures, key),
         )
-        record(db, task, action, target, note)
+        seq = record(db, task, action, target, note).lastrowid
+        if state == "Blocked":
+            db.execute("INSERT OR IGNORE INTO blocks VALUES(?)", (key,))
+        if action == "pass":
+            db.execute("INSERT INTO reviews VALUES(?,?)", (seq, token))
 
 
 def memory(db, role):

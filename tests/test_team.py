@@ -241,3 +241,52 @@ def test_comment_before_dispatch_does_not_requeue_completed_review(db):
     team.advance(db, PR, token, "pass", "complete")
     team.sync(db, lambda: updated)
     assert team.get(db, PR)["state"] == "Done"
+
+
+def test_unrelated_main_change_preserves_block_and_resolved_intake(db):
+    issue = "issue-51"
+
+    def items(base):
+        return {PR: (base, HEAD, "1", False), issue: (base, base, "1", False)}
+
+    team.sync(db, lambda: items(BASE))
+    step(db, "block", "needs authority")
+    for action in ("triage", "resolved"):
+        team.advance(db, issue, team.claim(db, issue)["claim"], action, "duplicate")
+    team.sync(db, lambda: items("c" * 40))
+    assert team.get(db, PR)["state"] == "Blocked"
+    assert team.get(db, issue)["state"] == "Done"
+    assert team.get(db, PR)["base"] == "c" * 40
+
+
+def test_hold_does_not_clear_manual_block(db):
+    step(db, "block", "missing authority")
+    team.sync(db, lambda: {PR: (BASE, HEAD, "draft", True)})
+    assert team.get(db, PR)["state"] == "Held"
+    with pytest.raises(ValueError):
+        team.resume(db, PR, "still held")
+    team.sync(db, lambda: ITEM)
+    assert team.get(db, PR)["state"] == "Blocked"
+    with pytest.raises(ValueError):
+        team.claim(db, PR)
+    team.resume(db, PR, "new authorization")
+    assert team.claim(db, PR)["owner"] == "jenny"
+
+
+def test_audit_passes_across_repeated_reviews(db, outer):
+    for stamp in ("first", "second"):
+        team.sync(db, lambda stamp=stamp: {PR: (BASE, HEAD, stamp, False)})
+        step(db, "review")
+        token = team.claim(db, PR)["claim"]
+        for kind in ("pr_reviewer", "independent_verifier"):
+            team.attest(db, PR, token, kind, stamp + kind, BASE, HEAD, stamp)
+        team.advance(db, PR, token, "pass", stamp)
+        assert token not in str(team.memory(db, "vera"))
+    with closing(team.connect(outer / "team")) as fresh:
+        results = fresh.execute(
+            """
+          SELECT history.note,verdicts.evidence FROM history JOIN reviews USING(seq)
+          JOIN verdicts USING(claim) WHERE history.task=? ORDER BY seq""",
+            (PR,),
+        )
+        assert [tuple(r) for r in results] == [("first", "first")] * 2 + [("second", "second")] * 2
