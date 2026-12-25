@@ -1,5 +1,9 @@
 # Working in Codex Cloud
 
+Use this guide for a separate Codex Cloud checkout or a manual release restore.
+[Dot's background team](../README.md#dot-engineering-workspace) has its own
+computer, account settings and private history.
+
 This workflow adapts [Boris Cherny’s cloud project setup](https://x.com/bcherny/status/2135821781680509089) to the trading research repository. Give Codex the desired outcome, the evidence it should use and the limits of the task. For example,
 
 > Investigate whether replay after an interrupted shadow trial can duplicate a dispatch. Reproduce any bug with synthetic observations, fix the cause and show the regression test. Keep the study controls frozen.
@@ -20,7 +24,7 @@ Setup requires package access. After setup, ask Codex to **use $verify** or run 
 ## Review and maintain
 
 - **Review a PR.** Ask Codex to review the diff against its base using the review guidelines in `AGENTS.md`. Ask for concrete failure cases and test evidence. On GitHub, `@codex review` works when Codex code review is enabled for the repo. GitHub Actions runs offline checks on pushes and pull requests.
-- **Maintain the project.** Use a Codex scheduled task against a clean copy of current `main`. Check recent CI failures, test stability, setup instructions and runtime. Reproduce a problem before changing anything. Return timings, results and a patch for review. Schedules belong to the account and are managed separately from Git.
+- **Maintain the project.** For a manual maintenance pass, start from a clean copy of current `main`. Check recent CI failures, test stability, setup instructions and runtime. Reproduce a problem before changing anything. Return timings, results and a patch for review.
 - **Optimize with evidence.** Compare the same command and fixtures before and after a change in the same environment. Confirm that the receipts and decisions still agree. Include the measured difference in the PR.
 - **Explain a design.** Use the [trial diagram](DESIGN.md) as a starting point. Ask for a diagram of the changed behavior and a worked synthetic example if a decision is hard to inspect in a diff.
 
@@ -28,31 +32,37 @@ Keep approvals for spending, market collection, merging and deployment independe
 
 ## Engineering queue and releases
 
-The coordinator uses [the engineering skill](../.agents/skills/engineering/SKILL.md).
-Roles are defined under [`.codex/agents`](../.codex/agents). They run for a task
-and exit. These profiles share the parent session's permissions. A separate agent
-provides independent judgment, not a separate GitHub identity.
+Dot's account automations handle routine engineering. The six-hour Codex
+jobs are paused. The Sunday checklist in the [engineering skill](../.agents/skills/engineering/SKILL.md)
+remains available for manual use. The [Codex role profiles](../.codex/agents)
+describe assignments in Codex Cloud. They share the parent session's permissions
+and do not create separate GitHub identities.
 
 | Trigger | What runs | Result |
 | --- | --- | --- |
+| Ready PR, new commit or review activity | Dot checks the PR into main and routes actionable changes | Review or repair on the current revision |
+| Hourly | Dot checks for changes and missed work | Follow-up on CI failures, retries, main changes and eligible issues |
 | Push or PR update | GitHub Actions on Python 3.11 and 3.13 | Lint, compile, offline tests and synthetic replay |
-| Codex queue check | Review, repair and independent verification as needed | Evidence on the exact revision, or a blocker |
 | Wednesday 10:17 UTC | GitHub Actions on Python 3.12 | CLI smoke tests, package drift, timings and offline checks |
-| Sunday maintenance | Codex in a fresh checkout | Triage flaky tests, runtime changes and documentation gaps |
 
-To queue a task, the repository owner opens an issue titled
+Give Dot an outcome directly or open an owner-authored issue titled
 `[engineering] <outcome>` with a reproducible case and acceptance criteria.
-For example, ask for a regression test that preserves the configured temporary
-directory across subprocesses. Keep experiments and market operations outside
-the engineering queue. To pause work on an item, mark the PR as draft or put
-`[hold]` in its title. Pausing the Codex schedule stops new coordinator runs.
-Existing GitHub CI and the market collector have separate triggers.
+To pause an item, mark its PR as draft or put `[hold]` in the title.
+GitHub CI and the market collector have separate triggers.
 
-The coordinator publishes only within its authorized scope. When enabled,
-automatic promotion requires a fresh review, separate verification, current CI,
-a clean PR and no unresolved requests. The PR author cannot grant a formal
-GitHub approval. The coordinator must honor required reviews and branch rules.
-The account schedule is configured separately from these files.
+Automatic merge is limited to owner-authored PRs from this repository's
+`codex/engineering/` branches into `main`. Eligible changes touch only
+`README.md`, `docs/*.md`, `tests/test_*.py` or `scripts/verify.py` and preserve
+research behavior, permissions, dependencies, deployment, automation and trust
+boundaries. Require two independent passes on the current base and head, green
+CI, no holds or unresolved reviews and the trusted `scripts.engineering_gate`
+check immediately before merging the expected head. GitHub review requirements
+still apply. The author cannot self-approve.
+
+After merge, confirm the tested tree and successful main CI. Only after
+isolated release verification can the coordinator fast-forward
+`codex/verified-research`. Updating this Git ref leaves existing workspaces and
+pinned studies in place.
 
 ### Codex Cloud deployment
 
