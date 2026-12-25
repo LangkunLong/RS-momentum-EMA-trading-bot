@@ -110,13 +110,33 @@ an active worker that picked up the change. A notification or CI run alone
 only confirms that GitHub saw the change. If the launch result is uncertain,
 check the run history before retrying. Keep receipts private.
 
+## Continuing an assignment
+
+The existing-chat coordinator keeps a single conversation for engineering.
+A wake-up asks it to consult its private workspace. A worker resumes its
+own thread when available. If that thread is gone, the coordinator gives
+its replacement the current task checkpoint and the relevant role profile.
+The two reviewers for a final revision always start independently.
+
+Keep the objective and acceptance criteria stable. Separate confirmed facts
+from rejected explanations. Record remaining uncertainty, the next action
+and evidence references alongside the task and revision. Before resuming,
+check the live source. A new revision needs new verification. An interrupted
+write stays unresolved until the destination confirms success or absence.
+
+The private coordinator has a stricter startup rule than a standalone
+checkout. If its workspace, policy or board is unavailable, it stops and
+reports the gap. It must never create a substitute board or post its
+history to GitHub. The task settings and recovery helper live outside Git.
+
 ## Privacy
 
 GitHub Actions runs CI. The local board cannot start a model, grant write
 access or change the collector. Private memory and lease coordination work
-only for processes sharing the same database. Never export or commit it. If the private board
-is absent, retain the existing GitHub-only flow. To deliberately provision
-a new empty board in an authorized workspace, run the following once.
+only for processes sharing the same database. Never export or commit it.
+Other checkouts can use the GitHub-only procedure without access to that
+history. To provision an empty board in a separately authorized workspace,
+run the following once.
 
 ```sh
 python -c 'from scripts.team import connect; connect().close()'
