@@ -89,13 +89,32 @@ records a completed review only. The database checks distinct IDs and matching
 revisions, and relies on the coordinator for accurate attribution. It grants
 no permission to publish, approve, merge or release. Apply all existing gates.
 
-## Activation and privacy
+## Event dispatch
 
-Dot's PR watch and hourly checks supply events and verified issue handoffs.
-GitHub Actions runs CI. The Codex engineering schedule launches workers on
-demand on its next pass. Nothing in this helper starts a model or changes the
-collector. Private memory and lease coordination work only for processes
-sharing the same database. Never export or commit it. If the private board
+Dot coordinates the handoff to Codex Cloud. On a new ready PR into main, a
+changed revision or actionable review feedback, Dot checks current GitHub
+state and uses **Run now** on the existing Codex engineering task. Dot also
+requests a run as soon as it files a verified engineering issue. The hourly watch
+checks for missed work, failed CI and other eligible engineering issues.
+The regular six-hour engineering pass remains a fallback.
+
+Skip drafts, holds, closed items, superseded commits and replies that only
+repeat the team's own findings. Group duplicate notifications by task,
+revision and new evidence. Reconcile pending work before dispatching again
+if a run is already active. A scheduled run in the future does not count
+as a running job. A failed or unconfirmed request must remain visible
+for reconciliation.
+
+To verify a handoff, match the GitHub event and revision to a new run or
+an active worker that picked up the change. A notification or CI run alone
+only confirms that GitHub saw the change. If the launch result is uncertain,
+check the run history before retrying. Keep receipts private.
+
+## Privacy
+
+GitHub Actions runs CI. The local board cannot start a model, grant write
+access or change the collector. Private memory and lease coordination work
+only for processes sharing the same database. Never export or commit it. If the private board
 is absent, retain the existing GitHub-only flow. To deliberately provision
 a new empty board in an authorized workspace, run the following once.
 
