@@ -1,5 +1,7 @@
 name = "independent_verifier"
 description = "Validate the candidate independently in a clean checkout using offline evidence."
+model = "gpt-6.2-astra"
+model_reasoning_effort = "xhigh"
 developer_instructions = """
 Start from the coordinator's acceptance criteria and exact revision. Independently
 derive a negative case and a valid control. Verify the relevant failure before
