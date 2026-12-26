@@ -1,6 +1,7 @@
 """Render immutable HTML. No scripts, server, external assets or browser APIs."""
 from argparse import ArgumentParser
 from html import escape
+import json
 from math import isfinite
 from pathlib import Path
 
@@ -225,11 +226,82 @@ def provenance(view):
             + "</details></section></div>")
 
 
-def render(view):
+
+def paper_pilot_section(journal):
+    """Validate private source inputs and display only allowlisted timeline facts."""
+    from core.price_volume_paper_pilot import SYNTHETIC, _unique_pairs, project
+
+    limit = 8 * 1024 * 1024
+    try:
+        with journal.open("rb") as stream:
+            raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError("paper pilot journal exceeds render limit")
+        view = project(json.loads(raw, object_pairs_hook=_unique_pairs))
+    except (OSError, ValueError, OverflowError, RecursionError):
+        return """<div class="cards"><section class="panel" aria-labelledby="paper-pilot">
+<p class="eyebrow">Paper execution / Read-only</p><h2 id="paper-pilot">Alpaca PAPER pilot</h2>
+<p class="badge warn">Pilot input unavailable or rejected</p>
+<p>Reconciled fill and feedback withheld. No broker status is established by this dashboard.</p>
+</section></div>"""
+
+    status = {
+        "awaiting_decision": "No order intent",
+        "hold": "Hold. No order intent",
+        "awaiting_exact_owner_approval": "Preview only. No approval or order evidence",
+        "preview_expired": "Expired unapproved preview retired. No order was reserved",
+        "approved_not_dispatched": "Approval recorded. No attempt reserved or order evidenced",
+        "reserved_reconcile_only": "Attempt reserved. Broker status unconfirmed; reconcile only",
+        "fill_reconciled": "Full fill reconciled from supplied evidence",
+        "follow_up_observed": "Full fill reconciled; next decision observed",
+    }[view["status"]]
+    feedback = view["feedback"]
+    badge = "Synthetic pilot fixture" if view["evidence_mode"] == SYNTHETIC else "Caller-attested paper evidence: not broker-authenticated"
+    entry, current = view["entry_summary"], view["decision"]
+    if entry:
+        idea = (f'{h(entry["symbol"])} qualified on {h(entry["signal_date"])}: SPY above its 200-session average, '
+                '20-session price breakout and at least 1.5× prior average volume.')
+        intent = (f'Buy one share at up to ${h(entry["limit_price"])} USD on {h(entry["session_date"])}, '
+                  'regular session only, day limit. ')
+        if view["status"] == "preview_expired":
+            intent += "Expired without approval or reservation."
+        elif entry["approved_at"]:
+            intent += f'Exact approval recorded at {fmt_time(entry["approved_at"])}.'
+        else:
+            intent += f'Exact approval required by {fmt_time(entry["expires_at"])}.'
+    else:
+        idea = {
+            "regime_off": "Hold. SPY did not close above its 200-session average.",
+            "no_unheld_breakout": "Hold. No unheld symbol met the frozen breakout and volume rules.",
+            "sub_dollar_limit_unsupported": "Hold. The capped limit is below the supported price range.",
+        }.get(current["reason"], "No actionable idea.") if current else "No decision recorded."
+        intent = "No approved intent."
+    fill = (f'{h(feedback["symbol"])}: one share at ${h(feedback["weighted_fill_price"])} USD '
+            f'at {fmt_time(feedback["filled_at"])}.') if feedback else "Withheld: no reconciled full fill."
+    lesson = ("The target position reconciled to +1 share. This is not return or strategy-performance evidence."
+              if feedback else "Withheld: no reconciled feedback.")
+    if view["status"] == "follow_up_observed":
+        choice = f'{h(current["selected"])} observed' if current["selected"] else 'Hold, no eligible candidate'
+        next_decision = (f'{choice} on {h(current["signal_date"])}. Uses reconciled holdings and prior feedback; '
+                         'no second intent is allowed.')
+    else:
+        next_decision = "No feedback-linked next decision recorded."
+    stages = {"Idea and rationale": idea, "Intent / approval": intent, "Order status": status, "Reconciled fill": fill,
+              "Feedback": lesson, "Next decision": next_decision}
+    timeline = "<ol>" + "".join(f"<li><h3>{h(label)}</h3><p>{value}</p></li>" for label, value in stages.items()) + "</ol>"
+    return f"""<div class="cards"><section class="panel" aria-labelledby="paper-pilot">
+<p class="eyebrow">Paper execution / Read-only</p><div class="one-line">
+<h2 id="paper-pilot">Alpaca PAPER pilot</h2><span class="badge{' warn' if not feedback else ''}">{badge}</span></div>
+<p class="muted">Separate from the historical synthetic replay. Local evidence checks only, with no account connection,
+order controls or authenticated broker status.</p>{timeline}</section></div>"""
+
+
+def render(view, *, paper_pilot=None):
     style = Path(__file__).with_name("design.css").read_text(encoding="utf-8")
     coverage = view["coverage"]
     line = " · ".join(coverage["window"]) if coverage else "Window unavailable"
     body = results(view) if view["status"] == "settled" else ""
+    pilot = paper_pilot_section(paper_pilot) if paper_pilot is not None else ""
     return f'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
@@ -239,7 +311,7 @@ def render(view):
 <main><div class="hero"><p class="eyebrow">Research companion / Trial #198 prototype</p>
 <h1>Price + volume replay</h1><p class="muted">{h(line)}. Historical fixture, not live market data.
 Alpaca remains the place to see real holdings and orders.</p></div>
-{status_sections(view)}{body}{provenance(view)}
+{status_sections(view)}{pilot}{body}{provenance(view)}
 </main><footer>Standalone snapshot · no broker connection, orders, model requests, or live refresh.</footer></body></html>
 '''
 
@@ -248,10 +320,11 @@ def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("database", type=Path)
     parser.add_argument("output", type=Path, help="Fresh directory for HTML and JSON; never the journal directory.")
+    parser.add_argument("--paper-pilot", type=Path, help="Private pilot journal, validated offline for the HTML only.")
     args = parser.parse_args()
     view = snapshot(args.database)
     args.output.mkdir(parents=True, exist_ok=False)
-    (args.output / "rsi-bot-replay.html").write_text(render(view), encoding="utf-8")
+    (args.output / "rsi-bot-replay.html").write_text(render(view, paper_pilot=args.paper_pilot), encoding="utf-8")
     (args.output / "view.json").write_bytes(canonical_json_bytes(view) + b"\n")
     print(view["status"])
 
