@@ -5,9 +5,21 @@ from dataclasses import replace
 
 import pytest
 
-from core.price_volume_agents import CampaignJournal
-from core.research_arena import run_arena
+from core import research_arena
+from core.price_volume_agents import CampaignJournal, canonical_json_bytes
+from core.selection import arena
+from core.selection.arena import run_arena
 from scripts.research_arena_demo import demonstrate, evaluator_smoke, synthetic_case
+
+
+def test_legacy_import_preserves_symbols_and_report(tmp_path):
+    for name in ("ARMS", "SCENARIOS", "SCHEMA", "ArenaPlan", "Block", "decision_view", "run_arena"):
+        assert getattr(research_arena, name) is getattr(arena, name)
+
+    plan, receipts = synthetic_case("delayed")
+    legacy = research_arena.run_arena(tmp_path / "legacy", plan, receipts.__getitem__)
+    current = run_arena(tmp_path / "current", plan, receipts.__getitem__)
+    assert canonical_json_bytes(legacy) == canonical_json_bytes(current)
 
 
 def test_known_edge_reversal_and_null_controls(tmp_path):

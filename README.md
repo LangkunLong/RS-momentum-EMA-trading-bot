@@ -183,6 +183,23 @@ Use `prepare` to create a separate pre-audit prefix; see the [operating guide](d
 
 ## Repository map
 
+The offline policy-selection arena lives in `core/selection/arena.py`. The
+`core.research_arena` import and `python -m scripts.research_arena_demo` command
+remain available.
+
+For new code, add a folder when there is real code to put in it:
+
+- `core/indicators/`: reusable calculations over observations available at the decision time.
+- `core/strategies/<family>/`: entry, exit and filter rules; no fill or cost logic.
+- `core/selection/`: methods that choose among existing policies, separate from the policies themselves.
+- `core/evaluation/`: causal simulation, fills, costs and scoring.
+- `core/data/`: data loading and point-in-time validation.
+- `core/research/`: experiment orchestration, feedback and optimization.
+
+The existing modules below stay at their current paths. Keep CLI entry points
+stable and do not move source files pinned by study receipts as part of routine
+folder cleanup.
+
 - `price_volume_research.py`: data, legacy campaign and bounded episode CLI.
 - `core/price_volume_agents.py`: campaign journal, validation and evidence lineage.
 - `core/price_volume_episodes.py` and `core/price_volume_evaluation.py`: bounded episodes and versioned receipt scoring.

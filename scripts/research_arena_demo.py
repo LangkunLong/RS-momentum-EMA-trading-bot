@@ -14,8 +14,8 @@ from core.price_volume_research import (
     evaluate_policy,
     load_existing_data,
 )
+from core.selection.arena import ArenaPlan, Block, run_arena
 from scripts.m1_offline_demo import write_fixture
-from core.research_arena import ArenaPlan, Block, run_arena
 
 CASES = ("positive", "null", "reversal", "delayed")
 POLICIES = ("p0", "ema", "cash")
