@@ -23,9 +23,12 @@ server, external assets, browser API calls or refresh. The accompanying `view.js
 is the canonical data projection. The fixed display clock is not the market close,
 capture time or valuation time. No report should be used for a live or active
 journal: the renderer refuses SQLite sidecars, reads immutably and withholds outcomes
-when sessions are not captured in order, a gap comes after the session was captured,
-any of the six receipt summaries disagrees with its recorded equity path, or stored
-feedback disagrees with the verified receipt derivation.
+when manual registration does not reconstruct, session or intake timestamps are not
+in order, or a gap comes after the session was captured. Before displaying outcomes,
+it reruns the six frozen simulations in memory using the pinned evaluator and its
+base/stress costs. Every recorded result, including fills, accounting, diagnostics,
+and settled feedback, must match the reconstructed evidence. This reads only the
+synthetic input, makes no external calls, and does not write or re-settle the source journal.
 The display supports only a maximum-drawdown decrease hypothesis. The digests check
 consistency, not authenticity of an arbitrary SQLite file.
 

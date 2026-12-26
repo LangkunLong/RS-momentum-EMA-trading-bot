@@ -10,8 +10,11 @@ import sqlite3
 
 import core.price_volume_agents as m1
 import core.price_volume_shadow as shadow
-from core.price_volume_diagnostics import diagnostic_delta
-from core.price_volume_research import INITIAL_EQUITY_USD, _metrics_for_result, research_utility
+from core.price_volume_diagnostics import diagnostic_delta, project_receipt
+from core.price_volume_research import (
+    BASE_COST_SCENARIO, INITIAL_EQUITY_USD, STRESS_COST_SCENARIO, _metrics_for_result, evaluate_policy,
+    research_utility,
+)
 
 SOURCE_REVISION = "1c2d51e9e31dfa25654bcba2f4b09390b65c69ad"
 SOURCE_TREE = "86ec98986189967a5ff9ea4d1c6ec1079915098e"
@@ -66,6 +69,22 @@ class FrozenJournal:
         return [r for r in self.read(event_type) if r["payload"].get(field) == value]
 
 
+def verify_trial_identity(trial):
+    """Reconstruct the complete manual preregistration without an output path or journal."""
+    prepared_at = shadow._utc(trial["prepared_at"])
+    registered_at = shadow._utc(trial["registered_at"])
+    require(prepared_at == registered_at, "Manual preparation and registration times must match.")
+    prepared = shadow._prepare_identity(
+        {"sessions": trial["sessions"], "search_seed": trial["search_seed"],
+         "alternative_entry": trial["context"].get("experiment_contract") == m1.ENTRY_PROPOSAL_CONTRACT},
+        {"source": "fixture", "captured_at": trial["captured_at"], "observations": trial["warmup"]},
+        None, prepared_at,
+    )
+    registration = shadow._registration(prepared, trial["proposal"], registered_at)
+    require(m1.canonical_json_bytes(trial) == m1.canonical_json_bytes(prepared | registration),
+            "Trial identity does not match canonical manual preparation and registration.")
+
+
 def observations(rows, sessions, symbols, *, gaps=False):
     captured = []
     by_day = {s["date"]: s for s in sessions}
@@ -74,6 +93,10 @@ def observations(rows, sessions, symbols, *, gaps=False):
         session = by_day[record["date"]]
         receipt_time = shadow._utc(record["recorded_at"])
         lag = (receipt_time - shadow._utc(session["close"])).total_seconds()
+        keys = {"date", "recorded_at", "seconds_after_close", "missing_symbols" if gaps else "bars"}
+        require(record.keys() == keys and record["recorded_at"] == receipt_time.isoformat()
+                and m1.canonical_json_bytes(record["seconds_after_close"]) == m1.canonical_json_bytes(lag),
+                "Capture event does not match the canonical recorded schema.")
         require(0 <= lag == record["seconds_after_close"] and receipt_time <= shadow._utc(SNAPSHOT_CLOCK),
                 "Capture timestamp does not match the frozen session.")
         if gaps:
@@ -82,7 +105,8 @@ def observations(rows, sessions, symbols, *, gaps=False):
                     "Recorded gap does not match the frozen cohort.")
         else:
             bars = record["bars"]
-            require(shadow._normalize_bars(bars) == bars and [bar["ticker"] for bar in bars] == symbols,
+            require(m1.canonical_json_bytes(shadow._normalize_bars(bars)) == m1.canonical_json_bytes(bars)
+                    and [bar["ticker"] for bar in bars] == symbols,
                     "Captured bars do not match the frozen cohort.")
         captured.append(record)
     return captured
@@ -141,9 +165,8 @@ def policy_comparison(receipts, diagnostics, dates):
 
 
 def verify_receipt_envelopes(receipts, trial, feedback):
-    # The canonical feedback verifier checks the receipt bodies and these two
-    # input hashes. Bind each event envelope to those verified values using
-    # the same identity as _policy_receipts, without its evaluate/write path.
+    # Bind each event envelope to the same identity as _policy_receipts,
+    # without calling its cache or write path.
     scope = m1.content_hash({"trial": feedback["trial_sha256"],
                              "forward_observations": feedback["observation_sha256"]})
     start, end = feedback["window"]
@@ -158,9 +181,30 @@ def verify_receipt_envelopes(receipts, trial, feedback):
                 "scope_sha256": scope,
                 "evaluation_key": f"{scope}:{start}:{end}:{policy_hash}:{scenario}",
             }
+            require(event.keys() == expected.keys() | {"event_id", "result"},
+                    f"Unexpected saved receipt envelope for {event_id}.")
             for field, expected_value in expected.items():
                 require(event.get(field) == expected_value,
                         f"Saved receipt envelope mismatch for {event_id}: {field}.")
+
+
+def verify_receipt_replay(receipts, trial, forward, diagnostics):
+    """Validate all six full results through the pinned, pure synthetic evaluator."""
+    data = shadow._evaluation_data(trial, forward)
+    require(diagnostics.keys() == ARM_NAMES.keys(), "Unexpected diagnostics arms.")
+    for arm in ARM_NAMES:
+        policy = shadow.PolicySpec(**trial[arm])
+        require(diagnostics[arm].keys() == set(SCENARIOS), "Unexpected diagnostics scenarios.")
+        for scenario in (BASE_COST_SCENARIO, STRESS_COST_SCENARIO):
+            scenario_id = scenario.scenario_id
+            event_id = f"{arm}:{scenario_id}"
+            expected = evaluate_policy(data, policy, start=forward[0]["date"], end=forward[-1]["date"],
+                                       friction_scenario=scenario)
+            require(m1.canonical_json_bytes(receipts[event_id]["result"]) == m1.canonical_json_bytes(expected),
+                    f"Saved evaluator result does not reproduce for {event_id}.")
+            packet = project_receipt(expected, receipt_id=event_id, data=data)
+            require(m1.canonical_json_bytes(diagnostics[arm][scenario_id]) == m1.canonical_json_bytes(packet),
+                    f"Saved diagnostics do not reproduce for {event_id}.")
 
 
 def verify_feedback_derivation(receipts, trial, forward, diagnostics, feedback):
@@ -183,6 +227,13 @@ def verify_feedback_derivation(receipts, trial, forward, diagnostics, feedback):
     spy = [bar["close"] for row in trial["warmup"] + forward for bar in row["bars"] if bar["ticker"] == "SPY"]
     prior = len(trial["warmup"]) - 1
     derived = {
+        "trial_sha256": m1.content_hash(trial),
+        "observation_sha256": m1.content_hash(forward),
+        "window": [forward[0]["date"], forward[-1]["date"]],
+        "candidate": trial["candidate"],
+        "candidate_sha256": m1.policy_hash(shadow.PolicySpec(**trial["candidate"])),
+        "receipts": {arm: {scenario: m1.content_hash(results[arm][scenario]) for scenario in SCENARIOS}
+                     for arm in ARM_NAMES},
         "prediction": trial["proposal"]["prediction"],
         "hypothesis_outcome": verdict,
         "scores": scores,
@@ -194,6 +245,8 @@ def verify_feedback_derivation(receipts, trial, forward, diagnostics, feedback):
             "spy_return_forward_window": spy[-1] / spy[prior] - 1,
         },
     }
+    derived["evidence_id"] = f"shadow:{m1.content_hash(derived)}"
+    require(feedback.keys() == derived.keys(), "Unexpected settled feedback fields.")
     for field, value in derived.items():
         require(m1.canonical_json_bytes(feedback[field]) == m1.canonical_json_bytes(value),
                 f"Saved feedback does not match verified evidence: {field}.")
@@ -285,14 +338,14 @@ def snapshot(database: Path):
         require(order == sorted(order), "Capture and settlement event phases are out of order.")
         root = initial[0]["payload"]
         trial = root["identity"]
-        require(root["schema_version"] == 1 and trial["kind"] == "price_volume_shadow"
+        require(root.keys() == {"schema_version", "identity"} and type(root["schema_version"]) is int
+                and root["schema_version"] == 1 and trial["kind"] == "price_volume_shadow"
                 and trial["version"] == shadow.SHADOW_VERSION and trial["source"] == "fixture"
                 and trial["source_hashes"] == shadow._source_hashes()
                 and m1.content_hash(trial["source_hashes"]) == SOURCE_HASHES_SHA256
                 and trial["prior_feedback"] is None,
                 "Journal source, evaluator version, or synthetic lineage does not match.")
-        registration = shadow._registration(trial, trial["proposal"], shadow._utc(trial["registered_at"]))
-        require(all(trial[key] == val for key, val in registration.items()), "Trial registration details disagree.")
+        verify_trial_identity(trial)
         prediction = trial["proposal"]["prediction"]
         require((prediction["metric"], prediction["direction"]) == ("max_drawdown", "decrease"),
                 "This replay only shows a preregistered maximum-drawdown decrease hypothesis.")
@@ -301,11 +354,15 @@ def snapshot(database: Path):
         by_day = {r["date"]: r for r in sessions}
         require(sessions == trial["sessions"], "Registered window is not canonical.")
         earliest = 0
+        last_intake = shadow._utc(trial["registered_at"])
         for row in journal.rows:
             if row["event_type"] not in ("shadow_observation", "shadow_gap"):
                 continue
             require(earliest < len(dates) and row["payload"]["date"] == dates[earliest],
                     "Capture or gap is not for the earliest missing session.")
+            intake = shadow._utc(row["payload"]["recorded_at"])
+            require(intake >= last_intake, "Capture and gap intake timestamps must be nondecreasing.")
+            last_intake = intake
             if row["event_type"] == "shadow_observation":
                 earliest += 1
         forward = observations(journal.read("shadow_observation"), sessions, trial["symbols"])
@@ -334,11 +391,13 @@ def snapshot(database: Path):
         keys = [event["payload"]["event_id"] for event in evaluated]
         require(sorted(keys) == sorted(KEYS), "Expected one receipt for each of the six arm/scenario combinations.")
         payload = settled[0]["payload"]
+        require(payload.keys() == {"feedback", "diagnostics"}, "Unexpected settlement fields.")
         shadow._verify_settled_feedback(journal, trial, forward, payload)
         feedback, diagnostics = payload["feedback"], payload["diagnostics"]
         receipts = {event["payload"]["event_id"]: event["payload"] for event in evaluated}
         verify_receipt_envelopes(receipts, trial, feedback)
         comparison = policy_comparison(receipts, diagnostics, dates)
+        verify_receipt_replay(receipts, trial, forward, diagnostics)
         verify_feedback_derivation(receipts, trial, forward, diagnostics, feedback)
         p0 = receipts["incumbent:base"]
         account = p0_account(p0["result"], p0["result_sha256"],

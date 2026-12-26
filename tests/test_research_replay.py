@@ -390,3 +390,140 @@ def test_rehashed_summary_must_match_equity_and_trades(field, value, database, t
     view = snapshot(candidate)
     assert view["status"] == "mismatch" and view["feedback"] is None and view["account"] is None
     assert view["reason"] == f"Saved accounting metric mismatch for candidate:stress: {field}."
+
+
+def rebind_result(original, event_id, replacement):
+    """Rebuild ordinary receipt/diagnostic/utility hashes after changing one result."""
+    from core import price_volume_agents as m1
+    from core import price_volume_shadow as shadow
+    from core.price_volume_diagnostics import diagnostic_delta, project_receipt
+    from core.price_volume_research import research_utility
+
+    trial = json.loads(original[0][2])["identity"]
+    forward = [json.loads(raw) for _, kind, raw in original if kind == "shadow_observation"]
+    data = shadow._evaluation_data(trial, forward)
+    results = {arm: {} for arm in ("incumbent", "candidate", "search")}
+    altered = list(original)
+    for i, (seq, kind, raw) in enumerate(original):
+        if kind != "policy_evaluated":
+            continue
+        payload = json.loads(raw)
+        arm, scenario = payload["event_id"].split(":")
+        if payload["event_id"] == event_id:
+            payload["result"] = replacement(payload["result"], data, trial)
+            payload["result_sha256"] = content_hash(payload["result"])
+            altered[i] = (seq, kind, json.dumps(payload))
+        results[arm][scenario] = payload["result"]
+    seq, kind, raw = original[-1]
+    payload = json.loads(raw)
+    diagnostics = {arm: {scenario: project_receipt(result, receipt_id=f"{arm}:{scenario}", data=data)
+                         for scenario, result in pair.items()} for arm, pair in results.items()}
+    feedback = payload["feedback"]
+    feedback["receipts"] = {arm: {scenario: packet["receipt_sha256"] for scenario, packet in pair.items()}
+                            for arm, pair in diagnostics.items()}
+    comps = ("candidate", "search")
+    feedback["scores"] = {arm: research_utility(results["incumbent"], results[arm]) for arm in comps}
+    feedback["comparison"] = {arm: {scenario: diagnostic_delta(packet, diagnostics["incumbent"][scenario])
+                                    for scenario, packet in diagnostics[arm].items()} for arm in comps}
+    feedback["hypothesis_outcome"] = m1._hypothesis_outcome(
+        {"response": trial["proposal"]}, feedback["scores"]["candidate"],
+    )
+    feedback.pop("evidence_id")
+    feedback["evidence_id"] = f"shadow:{content_hash(feedback)}"
+    altered[-1] = (seq, kind, json.dumps({"feedback": feedback, "diagnostics": diagnostics}))
+    return altered
+
+
+@pytest.mark.parametrize("event_id", KEYS)
+def test_rehashed_impossible_execution_price_in_any_arm_is_withheld(event_id, database, tmp_path):
+    def impossible(result, data, trial):
+        buy = next(fill for fill in result["fills"] if fill["side"] == "BUY")
+        assert buy["quantity"] > 0 and buy["gross_value"] > 0
+        buy["execution_price"] = 0.0
+        return result
+
+    target = separate_fixture(database, tmp_path / "impossible-fill.sqlite3",
+                              lambda original: rebind_result(original, event_id, impossible))
+    valid = snapshot(database)
+    assert valid["status"] == "settled"
+    before = target.read_bytes()
+    view = snapshot(target)
+    assert target.read_bytes() == before
+    assert view["status"] == "mismatch" and view["feedback"] is None and view["account"] is None
+    assert view["reason"] == f"Saved evaluator result does not reproduce for {event_id}."
+
+
+def test_coherent_receipt_with_wrong_cost_is_withheld(database, tmp_path):
+    from core.backtest_fills import FrictionScenario
+    from core.price_volume_research import PolicySpec, evaluate_policy
+
+    event_id = "candidate:stress"
+
+    def wrong_cost(original, data, trial):
+        actual = evaluate_policy(data, PolicySpec(**trial["candidate"]), start=original["start"], end=original["end"],
+                                 friction_scenario=FrictionScenario("stress", 5, 5, 0))
+        assert actual["scenario"]["scenario_id"] == original["scenario"]["scenario_id"]
+        assert actual["fills"] != original["fills"]
+        return actual
+
+    target = separate_fixture(database, tmp_path / "wrong-cost.sqlite3",
+                              lambda original: rebind_result(original, event_id, wrong_cost))
+    assert snapshot(database)["status"] == "settled"
+    view = snapshot(target)
+    assert view["status"] == "mismatch" and view["feedback"] is None and view["account"] is None
+    assert view["reason"] == f"Saved evaluator result does not reproduce for {event_id}."
+
+
+def test_gap_intake_cannot_be_later_than_matching_capture(tmp_path):
+    from datetime import datetime, timedelta
+
+    retried = generate(tmp_path / "same-time-retry", retry_gap=True)
+    assert snapshot(retried)["status"] == "settled"
+    def mutate(original):
+        altered = list(original)
+        index = next(i for i, (_, kind, _) in enumerate(original) if kind == "shadow_gap")
+        seq, kind, raw = original[index]
+        gap = json.loads(raw)
+        capture = json.loads(original[index + 1][2])
+        assert capture["date"] == gap["date"] and capture["recorded_at"] == gap["recorded_at"]
+        gap["recorded_at"] = (datetime.fromisoformat(gap["recorded_at"]) + timedelta(hours=1)).isoformat()
+        gap["seconds_after_close"] += 3600.0
+        altered[index] = (seq, kind, json.dumps(gap))
+        return altered
+
+    target = separate_fixture(retried, tmp_path / "late-intake.sqlite3", mutate)
+    assert rows(target)[-7:] == rows(retried)[-7:]
+    view = snapshot(target)
+    assert view["status"] == "mismatch" and view["feedback"] is None and view["account"] is None
+    assert view["reason"] == "Capture and gap intake timestamps must be nondecreasing."
+
+
+def test_self_hashed_extra_feedback_fields_are_not_exported(database, tmp_path):
+    def mutate(original):
+        seq, kind, raw = original[-1]
+        payload = json.loads(raw)
+        feedback = payload["feedback"]
+        feedback["unknown"] = "not part of trusted feedback"
+        feedback.pop("evidence_id")
+        feedback["evidence_id"] = f"shadow:{content_hash(feedback)}"
+        return original[:-1] + [(seq, kind, json.dumps(payload))]
+
+    target = separate_fixture(database, tmp_path / "extra-feedback.sqlite3", mutate)
+    assert snapshot(database)["status"] == "settled"
+    view = snapshot(target)
+    assert view["status"] == "mismatch" and view["feedback"] is None and view["account"] is None
+    assert view["reason"] == "Unexpected settled feedback fields."
+
+
+def test_input_identity_requires_canonical_preparation(database, tmp_path):
+    def mutate(original):
+        seq, kind, raw = original[0]
+        payload = json.loads(raw)
+        payload["identity"]["minimum_closed_trades"] += 1
+        return [(seq, kind, json.dumps(payload))] + original[1:21]
+
+    target = separate_fixture(database, tmp_path / "changed-preregistered-constraint.sqlite3", mutate)
+    assert snapshot(database)["status"] == "settled"
+    view = snapshot(target)
+    assert view["status"] == "mismatch" and view["account"] is None
+    assert view["reason"] == "Trial identity does not match canonical manual preparation and registration."
