@@ -527,3 +527,53 @@ def test_input_identity_requires_canonical_preparation(database, tmp_path):
     view = snapshot(target)
     assert view["status"] == "mismatch" and view["account"] is None
     assert view["reason"] == "Trial identity does not match canonical manual preparation and registration."
+
+
+@pytest.mark.parametrize(("index", "field"), ((0, "schema_version"), (0, "source"), (-1, "verdict")))
+def test_duplicate_json_keys_are_rejected_even_if_values_identical(index, field, database, tmp_path):
+    import re
+
+    def mutate(original):
+        altered = list(original)
+        seq, kind, raw = original[index]
+        pattern = r'("' + field + r'"\s*:\s*(?:[0-9]+|"[^"]+"))'
+        changed, count = re.subn(pattern, r"\1,\1", raw, count=1)
+        assert count == 1 and changed != raw and json.loads(changed) == json.loads(raw)
+        altered[index] = (seq, kind, changed)
+        return altered
+
+    target = separate_fixture(database, tmp_path / "duplicate-json-key.sqlite3", mutate)
+    assert snapshot(database)["status"] == "settled"
+    view = snapshot(target)
+    assert view["status"] == "mismatch" and view["feedback"] is None and view["account"] is None
+    assert view["reason"] == "Duplicate JSON field in frozen event."
+
+
+@pytest.mark.parametrize(("payload", "reason"), (
+    (b"{}", "Frozen event rows must contain integer sequence and text fields."),
+    ("[]", "Frozen event payload must be a JSON object."),
+    ('{"extra":NaN}', "Nonfinite JSON value in frozen event."),
+    ("[" * 1500 + "0" + "]" * 1500, ("Frozen source or receipt verification failed (RecursionError).",
+                                          "Frozen event payload must be a JSON object.")),
+))
+def test_malformed_event_payload_fails_closed(payload, reason, database, tmp_path):
+    def mutate(original):
+        seq, kind, _ = original[0]
+        return [(seq, kind, payload)] + original[1:]
+
+    target = separate_fixture(database, tmp_path / "malformed-event.sqlite3", mutate)
+    view = snapshot(target)
+    assert view["status"] == "mismatch" and view["feedback"] is None and view["account"] is None
+    # Deep array input can hit the runtime's recursion cap or be rejected as
+    # a non-object after successful parsing; neither may expose any evidence.
+    assert view["reason"] in (reason if isinstance(reason, tuple) else (reason,))
+
+
+def test_event_count_is_bounded(database, tmp_path):
+    from scripts.research_replay.project import MAX_EVENT_ROWS
+
+    target = separate_fixture(database, tmp_path / "oversized-row-count.sqlite3",
+                              lambda _: [(i, "shadow_gap", "{}") for i in range(1, MAX_EVENT_ROWS + 2)])
+    view = snapshot(target)
+    assert view["status"] == "mismatch" and view["feedback"] is None and view["account"] is None
+    assert view["reason"] == "Source exceeds the prototype event limit."

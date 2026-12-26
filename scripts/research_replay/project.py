@@ -21,6 +21,8 @@ SOURCE_TREE = "86ec98986189967a5ff9ea4d1c6ec1079915098e"
 SOURCE_HASHES_SHA256 = "18f0d7a32380ea699b3dfff7af1b2b121817e1d82316b3c595fc90c8230247a9"
 SNAPSHOT_CLOCK = "2020-11-10T23:30:00+00:00"
 ARM_NAMES = {"incumbent": "P0 incumbent", "candidate": "Candidate", "search": "Seeded control"}
+MAX_DATABASE_BYTES = 10 * 1024 * 1024
+MAX_EVENT_ROWS = 4096
 SCENARIOS = ("base", "stress")
 KEYS = [f"{arm}:{scenario}" for arm in ARM_NAMES for scenario in SCENARIOS]
 
@@ -38,28 +40,56 @@ def cent(value):
     return Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
+def unique_json_object(pairs):
+    obj = dict(pairs)
+    require(len(obj) == len(pairs), "Duplicate JSON field in frozen event.")
+    return obj
+
+
+def reject_json_constant(_value):
+    raise Mismatch("Nonfinite JSON value in frozen event.")
+
+
+def frozen_digest(database):
+    with database.open("rb") as stream:
+        raw = stream.read(MAX_DATABASE_BYTES + 1)
+    require(len(raw) <= MAX_DATABASE_BYTES, "Source exceeds the prototype size limit.")
+    return sha256(raw).hexdigest()
+
+
+def require_no_sidecars(database):
+    require(not any(Path(f"{database}{s}").exists() for s in ("-wal", "-shm", "-journal")),
+            "Source has SQLite sidecars; freeze it before display.")
+
+
 class FrozenJournal:
     """Static snapshot only, not a reader for an active campaign or its WAL."""
 
     def __init__(self, database: Path):
         database = database.resolve(strict=True)
         require(database.is_file(), "Source snapshot is not a file.")
-        require(not any(Path(f"{database}{s}").exists() for s in ("-wal", "-shm", "-journal")),
-                "Source has SQLite sidecars; freeze it before display.")
-        require(database.stat().st_size <= 10 * 1024 * 1024, "Source exceeds the prototype size limit.")
-        self.database_sha256 = sha256(database.read_bytes()).hexdigest()
+        require_no_sidecars(database)
+        require(database.stat().st_size <= MAX_DATABASE_BYTES, "Source exceeds the prototype size limit.")
+        self.database_sha256 = frozen_digest(database)
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro&immutable=1", uri=True)) as con:
             con.execute("PRAGMA query_only=ON")
             con.execute("PRAGMA trusted_schema=OFF")
             require(con.execute("PRAGMA quick_check").fetchall() == [("ok",)], "SQLite integrity check failed.")
             require(con.execute("SELECT type FROM sqlite_schema WHERE name='events'").fetchall() == [("table",)],
                     "Expected the frozen event table.")
-            rows = con.execute("SELECT sequence, event_type, payload_json FROM events ORDER BY sequence").fetchall()
-        require(sha256(database.read_bytes()).hexdigest() == self.database_sha256,
-                "Frozen source bytes changed while being read.")
+            rows = con.execute("SELECT sequence, event_type, payload_json FROM events ORDER BY sequence LIMIT ?",
+                               (MAX_EVENT_ROWS + 1,)).fetchall()
+        require(len(rows) <= MAX_EVENT_ROWS, "Source exceeds the prototype event limit.")
+        require_no_sidecars(database)
+        require(frozen_digest(database) == self.database_sha256, "Frozen source bytes changed while being read.")
+        require(all(type(seq) is int and type(event) is str and type(raw) is str for seq, event, raw in rows),
+                "Frozen event rows must contain integer sequence and text fields.")
         require([row[0] for row in rows] == list(range(1, len(rows) + 1)), "Journal event sequence has a gap.")
-        self.rows = [{"sequence": seq, "event_type": event, "payload": json.loads(raw)}
-                     for seq, event, raw in rows]
+        self.rows = []
+        for seq, event, raw in rows:
+            obj = json.loads(raw, object_pairs_hook=unique_json_object, parse_constant=reject_json_constant)
+            require(type(obj) is dict, "Frozen event payload must be a JSON object.")
+            self.rows.append({"sequence": seq, "event_type": event, "payload": obj})
 
     def read(self, kind):
         return [r for r in self.rows if r["event_type"] == kind]
@@ -407,6 +437,6 @@ def snapshot(database: Path):
                        "feedback": feedback, "reason": "All six evaluator receipts match the sealed trial."}
     except Mismatch as exc:
         return view | {"reason": str(exc)}
-    except (ValueError, TypeError, KeyError, IndexError, ArithmeticError, OSError,
+    except (ValueError, TypeError, KeyError, IndexError, ArithmeticError, OSError, RecursionError,
             sqlite3.Error, m1.CampaignError) as exc:
         return view | {"reason": f"Frozen source or receipt verification failed ({type(exc).__name__})."}

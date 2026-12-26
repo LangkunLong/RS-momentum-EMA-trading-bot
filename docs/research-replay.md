@@ -22,7 +22,9 @@ Open the generated `dashboard/rsi-bot-replay.html` in a browser. It has no scrip
 server, external assets, browser API calls or refresh. The accompanying `view.json`
 is the canonical data projection. The fixed display clock is not the market close,
 capture time or valuation time. No report should be used for a live or active
-journal: the renderer refuses SQLite sidecars, reads immutably and withholds outcomes
+journal: the renderer refuses SQLite sidecars, reads immutably, and limits the
+prototype to 10 MiB and 4,096 events. Duplicate JSON keys, nonfinite constants,
+and malformed rows are rejected. It withholds outcomes
 when manual registration does not reconstruct, session or intake timestamps are not
 in order, or a gap comes after the session was captured. Before displaying outcomes,
 it reruns the six frozen simulations in memory using the pinned evaluator and its
