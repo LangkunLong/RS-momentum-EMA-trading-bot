@@ -386,7 +386,24 @@ def validate_agent_revision(
     return candidate
 
 
+CONTINUOUS_CONTRACT = "price-volume-continuous/v1"
+CONTINUOUS_DECISION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["action", "policy_hash", "context_sha256", "evidence_ids", "prediction"],
+    "properties": {
+        "action": {"type": "string", "enum": ["KEEP", "ADOPT", "ABSTAIN"]},
+        "policy_hash": {"type": ["string", "null"]},
+        "context_sha256": {"type": "string"},
+        "evidence_ids": PROPOSAL_SCHEMA["properties"]["evidence_ids"],
+        "prediction": PROPOSAL_SCHEMA["properties"]["prediction"],
+    },
+}
+
+
 def _worker_schema_for_request(request: dict[str, Any]) -> dict[str, Any]:
+    if request.get("experiment_contract") == CONTINUOUS_CONTRACT and request.get("phase") == "continuous_commit":
+        return CONTINUOUS_DECISION_SCHEMA
     if request.get("phase") == "self_revision":
         return REVISION_SCHEMA
     if request.get("experiment_contract") == ENTRY_CONTRACT:

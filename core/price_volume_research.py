@@ -85,6 +85,22 @@ class PolicySpec:
         return values
 
 
+@dataclass(frozen=True)
+class PolicyActivation:
+    """At this session's close, use this strategy for all new signals."""
+
+    session: str
+    policy: PolicySpec
+    allow_entries: bool = True
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.session) is not str or date.fromisoformat(self.session).isoformat() != self.session
+            or not isinstance(self.policy, PolicySpec) or type(self.allow_entries) is not bool
+        ):
+            raise ValueError("invalid dated policy activation")
+
+
 BASE_COST_SCENARIO = FrictionScenario("base", 5, 5, 0)
 STRESS_COST_SCENARIO = FrictionScenario("stress", 12, 13, 0)
 INITIAL_EQUITY_USD = 100_000.0
@@ -355,6 +371,68 @@ def evaluate_policy(
     friction_scenario: FrictionScenario = BASE_COST_SCENARIO,
 ) -> dict[str, Any]:
     """Run the fixed causal strategy over one panel under one cost scenario."""
+    return _evaluate_policy(data, policy, start=start, end=end, friction_scenario=friction_scenario)
+
+
+def evaluate_policy_schedule(
+    data: dict[str, Any],
+    schedule: tuple[PolicyActivation, ...],
+    *,
+    start: str,
+    end: str,
+    boundary: bool,
+    opening_policy: PolicySpec | None = None,
+    friction_scenario: FrictionScenario = BASE_COST_SCENARIO,
+) -> dict[str, Any]:
+    """Replay one account from inception through the revealed close.
+
+    An intermediate cutoff produces frozen next-open intents, not fills. The
+    next activation cannot alter those intents, and first applies at its close.
+    Initial warmup orders use the starting policy unless an opening policy
+    preserves the same warmup intents for a first-window probe. A true terminal
+    cutoff keeps the legacy no-final-signal convention.
+    """
+    if (
+        not isinstance(schedule, tuple) or not schedule or type(boundary) is not bool
+        or any(not isinstance(item, PolicyActivation) for item in schedule)
+    ):
+        raise ValueError("continuous evaluation requires a dated policy schedule and boundary flag")
+    dates = tuple(item.session for item in schedule)
+    sessions = tuple(data.get("sessions", ()))
+    if (
+        dates[0] != start or tuple(sorted(set(dates))) != dates
+        or not sessions or sessions[-1] != end
+        or not set(dates) <= set(sessions)
+        or any(str(day) > end for day in sessions)
+    ):
+        raise ValueError("dated policies must be ordered within the revealed panel")
+    bars, membership = data.get("bars"), data.get("membership")
+    if (
+        not isinstance(bars, pd.DataFrame) or not isinstance(membership, pd.DataFrame)
+        or str(data.get("metadata", {}).get("data_cutoff")) != end
+        or (bars["date"] > end).any() or (membership["effective_date"] > end).any()
+        or any(
+            (row.get(key) or "") > end for row in data.get("identity_map", ())
+            for key in ("identity_asof", "admitted_start", "admitted_end")
+        )
+    ):
+        raise ValueError("continuous evaluation accepts only the revealed observation prefix")
+    return _evaluate_policy(
+        data, opening_policy if opening_policy is not None else schedule[0].policy, start=start, end=end, friction_scenario=friction_scenario,
+        schedule=schedule, boundary=boundary,
+    )
+
+
+def _evaluate_policy(
+    data: dict[str, Any],
+    policy: PolicySpec,
+    *,
+    start: date | str,
+    end: date | str,
+    friction_scenario: FrictionScenario,
+    schedule: tuple[PolicyActivation, ...] = (),
+    boundary: bool = False,
+) -> dict[str, Any]:
     if not isinstance(policy, PolicySpec):
         raise ValueError("policy must be a PolicySpec")
     if not isinstance(friction_scenario, FrictionScenario):
@@ -412,6 +490,11 @@ def evaluate_policy(
     previous_close_equity = INITIAL_EQUITY_USD
     pending_exits: dict[str, str] = {}
     pending_entries: list[dict[str, object]] = []
+    activations = {item.session: item for item in schedule}
+    active = schedule[0] if schedule else None
+    pending_signal_date: str | None = None
+    pending_policy = policy
+    fill_intents: list[dict[str, object]] = []
     prior_close_regime = "unavailable"
     first_signal_index = first_index - 1
     if first_signal_index >= 0:
@@ -424,7 +507,10 @@ def evaluate_policy(
             )
             if history_valid:
                 prior_close_regime = "above_200dma" if regime else "at_or_below_200dma"
+            # The first scheduled decision is at the first session's close;
+            # it cannot cancel an order generated during the prior close.
             if regime:
+                pending_signal_date = sessions[first_signal_index]
                 pending_entries = _signal_candidates(
                     data=data,
                     policy=policy,
@@ -486,6 +572,31 @@ def evaluate_policy(
             "input_hashes": dict(data.get("input_hashes", {})),
         }
 
+    def intent(ticker: str, side: str) -> dict[str, object]:
+        return {
+            "intent_id": f"{pending_signal_date}:{side}:{ticker}",
+            "ticker": ticker,
+            "side": side,
+            "signal_date": pending_signal_date,
+            "policy": pending_policy.settings(),
+        }
+
+    def continuity() -> dict[str, Any]:
+        return {
+            "active_policy": active.policy.settings(),
+            "allow_entries": active.allow_entries,
+            "cash_cents": cash_cents,
+            "previous_close_equity": previous_close_equity,
+            "prior_close_spy_regime": prior_close_regime,
+            "fill_intents": fill_intents,
+            "friction_costs": dict(friction_costs),
+            "gross_turnover": turnover,
+            "pending_intents": {
+                "exits": [{**intent(ticker, "SELL"), "reason": reason} for ticker, reason in sorted(pending_exits.items())],
+                "entries": [{**intent(str(entry["ticker"]), "BUY"), **entry} for entry in pending_entries],
+            },
+        }
+
     def incomplete(
         day: str,
         reason: str,
@@ -508,6 +619,8 @@ def evaluate_policy(
                 },
             }
         )
+        if schedule:
+            base["continuity"] = continuity()
         return base
 
     def record_fill(ticker: str, day: str, fill: Any) -> None:
@@ -527,6 +640,8 @@ def evaluate_policy(
                 "commission_usd": fill.commission_usd,
             }
         )
+        if schedule:
+            fill_intents.append(intent(ticker, fill.side))
         turnover += fill.gross_value
         friction_costs["spread_usd"] += fill.spread_cost_usd
         friction_costs["market_impact_usd"] += fill.market_impact_cost_usd
@@ -688,8 +803,13 @@ def evaluate_policy(
         }
         previous_close_equity = equity
 
-        if day_index == final_index:
+        # A new policy can govern this close, never the open just processed.
+        if day in activations:
+            active = activations[day]
+        if day_index == final_index and not boundary:
             continue
+        close_policy = active.policy if active is not None else policy
+        pending_signal_date, pending_policy = day, close_policy
         regime_days = sessions[max(0, day_index - 199) : day_index + 1]
         if len(regime_days) < 200:
             regime_on = False
@@ -709,10 +829,10 @@ def evaluate_policy(
             if not regime_on:
                 pending_exits[ticker] = "market_regime_off"
                 continue
-            if day_index >= policy.exit_sessions:
+            if day_index >= close_policy.exit_sessions:
                 prior_lows = [
                     ticker_rows.get(session)
-                    for session in sessions[day_index - policy.exit_sessions : day_index]
+                    for session in sessions[day_index - close_policy.exit_sessions : day_index]
                 ]
                 if all(row is not None and row["bar_valid"] for row in prior_lows):
                     if ticker_rows[day]["close"] < min(row["low"] for row in prior_lows if row is not None):
@@ -723,14 +843,14 @@ def evaluate_policy(
         entry_slots = max(0, min(MAX_HOLDINGS, MAX_HOLDINGS - len(open_positions) + len(pending_exits)))
         pending_entries = _signal_candidates(
             data=data,
-            policy=policy,
+            policy=close_policy,
             day_index=day_index,
             sessions=sessions,
             rows_by_ticker=rows_by_ticker,
             events_by_ticker=events_by_ticker,
             held_tickers=set(open_positions),
             regime_on=regime_on,
-        )[:entry_slots]
+        )[:entry_slots] if active is None or active.allow_entries else []
 
     final_equity = float(last_valuation["equity"])
     positions = position_snapshot()
@@ -764,6 +884,9 @@ def evaluate_policy(
             "pending_intents": {"exits": [], "entries": []},
         }
     )
+    if schedule:
+        result["continuity"] = continuity()
+        result["pending_intents"] = result["continuity"]["pending_intents"]
     return result
 
 
