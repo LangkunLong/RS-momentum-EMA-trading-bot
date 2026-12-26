@@ -1,15 +1,17 @@
 """Fail-closed projection of one frozen, synthetic-only shadow trial."""
 from contextlib import closing
+from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 from hashlib import sha256
 import json
+from math import isfinite
 from pathlib import Path
 import sqlite3
 
 import core.price_volume_agents as m1
 import core.price_volume_shadow as shadow
 from core.price_volume_diagnostics import diagnostic_delta
-from core.price_volume_research import research_utility
+from core.price_volume_research import INITIAL_EQUITY_USD, _metrics_for_result, research_utility
 
 SOURCE_REVISION = "1c2d51e9e31dfa25654bcba2f4b09390b65c69ad"
 SOURCE_TREE = "86ec98986189967a5ff9ea4d1c6ec1079915098e"
@@ -86,6 +88,34 @@ def observations(rows, sessions, symbols, *, gaps=False):
     return captured
 
 
+def verify_receipt_metrics(receipt, event_id):
+    """Check summary arithmetic in each saved result without rerunning the evaluator."""
+    daily, final, metrics = receipt["daily_equity"], receipt["last_valuation"], receipt["metrics"]
+    for mark in daily:
+        equity, invested, exposure = (mark[key] for key in ("equity", "invested_value", "exposure"))
+        require(all(type(value) in (int, float) and isfinite(value) for value in (equity, invested, exposure))
+                and equity > 0 and invested >= 0 and exposure == invested / equity,
+                f"Invalid daily valuation for {event_id}.")
+    require(daily[-1]["date"] == final["date"] == receipt["last_valuation_date"]
+            and daily[-1]["equity"] == final["equity"] and final["positions"] == receipt["open_positions"],
+            f"Closing valuation does not match daily evidence for {event_id}.")
+    friction = {"spread_usd": 0.0, "market_impact_usd": 0.0, "commission_usd": 0.0}
+    turnover = 0.0
+    for fill in receipt["fills"]:
+        turnover += fill["gross_value"]
+        for key in friction:
+            friction[key] += fill[key if key == "commission_usd" else key.replace("_usd", "_cost_usd")]
+    derived = _metrics_for_result(
+        initial_equity=INITIAL_EQUITY_USD, final_equity=float(daily[-1]["equity"]),
+        elapsed_days=(date.fromisoformat(receipt["end"]) - date.fromisoformat(receipt["start"])).days,
+        daily_equity=daily, closed_trades=metrics["closed_trades"], open_positions=receipt["open_positions"],
+        friction_costs=friction, turnover=turnover,
+    )
+    for field, expected in derived.items():
+        require(m1.canonical_json_bytes(metrics[field]) == m1.canonical_json_bytes(expected),
+                f"Saved accounting metric mismatch for {event_id}: {field}.")
+
+
 def policy_comparison(receipts, diagnostics, dates):
     rows = []
     for event_id in KEYS:
@@ -96,6 +126,7 @@ def policy_comparison(receipts, diagnostics, dates):
         require(receipt["status"] == "complete" and packet["coverage"]["complete"]
                 and [r["date"] for r in receipt["daily_equity"]] == dates,
                 "At least one receipt is incomplete or does not match the session window.")
+        verify_receipt_metrics(receipt, event_id)
         metrics = receipt["metrics"]
         reference = receipts[f"incumbent:{scenario}"]["result"]["metrics"]
         rows.append({
@@ -269,9 +300,16 @@ def snapshot(database: Path):
         dates = [r["date"] for r in sessions]
         by_day = {r["date"]: r for r in sessions}
         require(sessions == trial["sessions"], "Registered window is not canonical.")
+        earliest = 0
+        for row in journal.rows:
+            if row["event_type"] not in ("shadow_observation", "shadow_gap"):
+                continue
+            require(earliest < len(dates) and row["payload"]["date"] == dates[earliest],
+                    "Capture or gap is not for the earliest missing session.")
+            if row["event_type"] == "shadow_observation":
+                earliest += 1
         forward = observations(journal.read("shadow_observation"), sessions, trial["symbols"])
         gaps = observations(journal.read("shadow_gap"), sessions, trial["symbols"], gaps=True)
-        require([r["date"] for r in forward] == dates[:len(forward)], "Captured sessions are not a contiguous prefix.")
         unresolved = sorted({r["date"] for r in gaps if r["date"] not in dates[:len(forward)]})
         latest = forward[-1] if forward else None
         coverage = {
@@ -300,8 +338,8 @@ def snapshot(database: Path):
         feedback, diagnostics = payload["feedback"], payload["diagnostics"]
         receipts = {event["payload"]["event_id"]: event["payload"] for event in evaluated}
         verify_receipt_envelopes(receipts, trial, feedback)
-        verify_feedback_derivation(receipts, trial, forward, diagnostics, feedback)
         comparison = policy_comparison(receipts, diagnostics, dates)
+        verify_feedback_derivation(receipts, trial, forward, diagnostics, feedback)
         p0 = receipts["incumbent:base"]
         account = p0_account(p0["result"], p0["result_sha256"],
                              diagnostics["incumbent"]["base"], sessions)

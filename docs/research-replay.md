@@ -23,8 +23,9 @@ server, external assets, browser API calls or refresh. The accompanying `view.js
 is the canonical data projection. The fixed display clock is not the market close,
 capture time or valuation time. No report should be used for a live or active
 journal: the renderer refuses SQLite sidecars, reads immutably and withholds outcomes
-when capture and settlement are out of order, any of six receipts fails to
-reconcile, or stored feedback disagrees with the verified receipt derivation.
+when sessions are not captured in order, a gap comes after the session was captured,
+any of the six receipt summaries disagrees with its recorded equity path, or stored
+feedback disagrees with the verified receipt derivation.
 The display supports only a maximum-drawdown decrease hypothesis. The digests check
 consistency, not authenticity of an arbitrary SQLite file.
 

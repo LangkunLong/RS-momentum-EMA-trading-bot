@@ -328,3 +328,65 @@ def test_valid_other_hypothesis_cannot_be_mislabeled(database, tmp_path, monkeyp
     view = snapshot(alternate)
     assert view["status"] == "mismatch" and view["feedback"] is None and view["account"] is None
     assert view["reason"] == "This replay only shows a preregistered maximum-drawdown decrease hypothesis."
+
+
+def test_gap_must_precede_its_own_capture(database, tmp_path):
+    retried = generate(tmp_path / "genuine-gap-retry", retry_gap=True)
+    valid = snapshot(retried)
+    assert valid["status"] == "settled"
+    assert valid["coverage"]["gap_reports"] == 1 and not valid["coverage"]["unresolved"]
+    assert valid["comparison"] == snapshot(database)["comparison"]
+
+    def mutate(original):
+        gap_index = next(i for i, (_, kind, _) in enumerate(original) if kind == "shadow_gap")
+        assert original[gap_index + 1][1] == "shadow_observation"
+        assert json.loads(original[gap_index][2])["date"] == json.loads(original[gap_index + 1][2])["date"]
+        reordered = (original[:gap_index] + [original[gap_index + 1], original[gap_index]]
+                     + original[gap_index + 2:])
+        return [(i, kind, raw) for i, (_, kind, raw) in enumerate(reordered, 1)]
+
+    late = separate_fixture(retried, tmp_path / "gap-after-capture.sqlite3", mutate)
+    assert rows(late)[-7:] == rows(retried)[-7:]  # Six receipts and settled feedback are unchanged.
+    view = snapshot(late)
+    assert view["status"] == "mismatch" and view["feedback"] is None and view["account"] is None
+    assert view["reason"] == "Capture or gap is not for the earliest missing session."
+
+
+@pytest.mark.parametrize(("field", "value"), (
+    ("total_return", 1.0), ("cagr", 1.0), ("max_drawdown", 0.5), ("closed_trade_count", 9),
+    ("initial_equity", 120000.0), ("final_equity", 200000.0),
+))
+def test_rehashed_summary_must_match_equity_and_trades(field, value, database, tmp_path):
+    def mutate(original):
+        altered = list(original)
+        for index, (sequence, kind, raw) in enumerate(original):
+            if kind != "policy_evaluated":
+                continue
+            payload = json.loads(raw)
+            if payload["event_id"] != "candidate:stress":
+                continue
+            payload["result"]["metrics"][field] = value
+            digest = content_hash(payload["result"])
+            payload["result_sha256"] = digest
+            altered[index] = sequence, kind, json.dumps(payload)
+            break
+        else:
+            pytest.fail("fixture did not contain candidate:stress")
+        sequence, kind, raw = original[-1]
+        payload = json.loads(raw)
+        payload["diagnostics"]["candidate"]["stress"]["receipt_sha256"] = digest
+        payload["feedback"]["receipts"]["candidate"]["stress"] = digest
+        if field in {"cagr", "max_drawdown", "closed_trade_count"}:
+            score = payload["feedback"]["scores"]["candidate"]["scenarios"]["stress"]
+            key = "closed_trade_count" if field == "closed_trade_count" else field
+            score[f"candidate_{key}"] = value
+        payload["feedback"].pop("evidence_id")
+        payload["feedback"]["evidence_id"] = f'shadow:{content_hash(payload["feedback"])}'
+        altered[-1] = sequence, kind, json.dumps(payload)
+        return altered
+
+    candidate = separate_fixture(database, tmp_path / "bad-accounting.sqlite3", mutate)
+    assert snapshot(database)["status"] == "settled"
+    view = snapshot(candidate)
+    assert view["status"] == "mismatch" and view["feedback"] is None and view["account"] is None
+    assert view["reason"] == f"Saved accounting metric mismatch for candidate:stress: {field}."
