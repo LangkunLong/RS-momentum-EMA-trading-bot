@@ -64,7 +64,9 @@ Read back the same order by the original client ID **and** by the returned broke
 | Evidence | Minimum observed native fields or required request record |
 | --- | --- |
 | Both native orders | `id`, `client_order_id`, `status`, `symbol`, `asset_id`, `asset_class`, `side`, `qty`, `type`, `time_in_force`, `limit_price`, `extended_hours`, `filled_qty`, `filled_avg_price`, `created_at`, `submitted_at`, `filled_at`, `updated_at`, `replaces`, `replaced_by`, `replaced_at`, `canceled_at`, `expired_at`, `failed_at`, `order_class`. Do not invent omitted null terminal fields. Optional execution-shaping fields must be absent/null on a plain limit;
-routing, advanced instructions, stop or trail terms are rejected. Broker timestamps support up to 9 fractional digits without truncation. |
+routing, advanced instructions, stop or trail terms, and native order group IDs or roles are rejected.
+When a native readback supplies `expires_at`, its full-precision timestamp must not precede the fill;
+both independent readbacks must agree if both supply it. Broker timestamps support up to 9 fractional digits without truncation. |
 | FILL query | `activity_type: "FILL"`, `direction: "asc"`, `after` one second before regular open, `until` exactly the after-account observation time, `page_size` (1–100), `pages`. Each page has request `page_token` and returned `rows`. First token is null (native request omits it); follow with the last returned activity ID, even after a short page, to an observed empty terminal response. No query-window/filter changes between pages. |
 | Native FILL row | `activity_type`, `id`, `order_id`, `symbol`, `side`, `type`, `transaction_time`, `qty`, `price`, `cum_qty`, `leaves_qty`. Preserve exact native amounts and timestamps. |
 | Positions/orders | Complete contemporaneous before- and after-order snapshots. Only the target holding may change, from absent to a native long US-equity position of exactly +1 share with the same asset ID as both order readbacks. No FILL for another order in the target symbol within the queried window. |
@@ -72,7 +74,9 @@ routing, advanced instructions, stop or trail terms are rejected. Broker timesta
 A filled status alone is insufficient. An exact duplicate FILL row is counted once; conflicting duplicate IDs or receipts are rejected. Fully filled upon settlement with one or several executions is permitted only if the cumulative quantity and leaves fields reconcile exactly to one share, both native order views agree with no conflicting cancellation, expiry, failure or replacement facts, fills were in-session and at/below the approved limit, the weighted price agrees with the broker aggregate to at least four decimal places (nearest rounding), and before/after holdings reconcile. Unknown, pending, partial, canceled, replaced, missing or mismatched results never produce full feedback. Omitted fields, inaccessible pages, unavailable authenticated account identity, and unclear timestamps are blockers, not values to infer. Verify the connector exposes the required native fields and terminal-page behavior in a supervised run; the offline tests do not establish that it does. Do not use a different broker/endpoint merely to obtain a missing field.
 
 Once a receipt passes, append a new `decision` on a later finalized market session with a new complete account snapshot matching the reconciled holdings.
-Overlapping calendar dates must retain the same regular opening and closing times, including any early close;
+Across the entire intersection of each prior and current calendar range, both the complete set of session dates
+and all regular opening and closing times must match, including any early close. Natural roll-off and future sessions
+outside the previously observed ranges are allowed;
 prices can legitimately restate under the fixed split-adjusted source. The same P0 kernel now excludes the filled symbol, and the decision binds the previous feedback digest. Even if another candidate appears, this one-shot pilot cannot create a second actionable intent. The report is operational evidence only; it establishes no return, learning advantage, robustness, strategy promotion or readiness for unattended use.
 
 ## Show the pilot in the existing replay dashboard

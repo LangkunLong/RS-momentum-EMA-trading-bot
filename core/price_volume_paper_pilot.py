@@ -217,13 +217,19 @@ def _market(raw: Any, plan: dict[str, Any], decision_at: datetime) -> tuple[dict
 
 
 def _decision(raw: dict[str, Any], plan: dict[str, Any], previous: dict[str, Any] | None,
-              feedback: dict[str, Any] | None, known_sessions: dict[str, dict[str, str]]) -> dict[str, Any]:
+              feedback: dict[str, Any] | None,
+              known_calendars: list[dict[str, dict[str, str]]]) -> dict[str, Any]:
     raw = _shape(raw, "kind decided_at market account", "decision event")
     decided_at = _utc(raw["decided_at"])
     panel, context = _market(raw["market"], plan, decided_at)
     sessions = {row["date"]: row for row in panel["sessions"]}
-    _check(all(known_sessions.get(day, row) == row for day, row in sessions.items()),
-           "exchange session facts contradict the prior decision")
+    for prior in known_calendars:
+        first, last = max(min(prior), min(sessions)), min(max(prior), max(sessions))
+        # Compare the complete overlapping ranges, including dates known not to be exchange sessions.
+        # Do not invent continuity across gaps in previously observed, disjoint date ranges.
+        old_overlap = {day: row for day, row in prior.items() if first <= day <= last}
+        new_overlap = {day: row for day, row in sessions.items() if first <= day <= last}
+        _check(old_overlap == new_overlap, "exchange session facts contradict the prior decision")
     observed_at, holdings = _account(raw["account"], plan, clear=True)
     _check(context["captured_at"] <= observed_at <= decided_at and decided_at - observed_at <= PREFLIGHT_AGE,
            "decision needs a contemporaneous positions/orders snapshot")
@@ -266,7 +272,7 @@ def _decision(raw: dict[str, Any], plan: dict[str, Any], previous: dict[str, Any
         else:
             decision.update(reason="sub_dollar_limit_unsupported")
     decision["decision_sha256"] = _digest(decision)
-    known_sessions.update(sessions)
+    known_calendars.append(sessions)
     return decision
 
 
@@ -325,6 +331,7 @@ def _order(raw: Any, preview: dict[str, Any], reserved_at: datetime,
     plain_limit_exclusions = (
         "notional", "advanced_instructions", "routing", "algorithm", "stop_price", "trail_price", "trail_percent",
         "hwm", "take_profit", "stop_loss", "take_profit_limit_price", "stop_loss_limit_price", "stop_loss_stop_price",
+        "group_id", "group_role",
     )
     _check(all(raw.get(key) is None for key in plain_limit_exclusions) and raw.get("legs") in (None, [])
            and raw.get("position_intent") in (None, "buy_to_open"),
@@ -339,8 +346,7 @@ def _order(raw: Any, preview: dict[str, Any], reserved_at: datetime,
            and _number(raw["filled_qty"], "filled quantity") == 1
            and _number(raw["limit_price"], "order limit") == Decimal(expected["limit_price"]),
            "native order differs from approved intent")
-    if "order_type" in raw:
-        _check(raw["order_type"] == expected["type"], "conflicting native order type")
+    _check(raw.get("order_type") in (None, expected["type"]), "conflicting native order type")
     created, submitted, filled, updated = (_broker_time(raw[key]) for key in
                                           ("created_at", "submitted_at", "filled_at", "updated_at"))
     _check((reserved_at, 0) <= submitted < (_utc(preview["expires_at"]), 0)
@@ -348,11 +354,13 @@ def _order(raw: Any, preview: dict[str, Any], reserved_at: datetime,
            and (reserved_at, 0) <= created <= filled and submitted <= filled < (_utc(session["close"]), 0)
            and filled <= updated,
            "order timestamps are outside the approved attempt or not causal")
+    expires = _broker_time(raw["expires_at"]) if raw.get("expires_at") is not None else None
+    _check(expires is None or filled <= expires, "native order fill is after its reported expiry")
     average = _number(raw["filled_avg_price"], "average filled price")
     _check(average <= Decimal(expected["limit_price"]), "native average exceeds the approved limit")
     return {"id": _token(raw["id"], "native order id"), "asset_id": _token(raw["asset_id"], "order asset ID"),
             "created_at": created, "submitted_at": submitted, "filled_at": filled, "updated_at": updated,
-            "average": average}
+            "average": average, "expires_at": expires}
 
 
 def _fill_pages(raw: Any, preview: dict[str, Any], order: dict[str, Any],
@@ -427,7 +435,10 @@ def _feedback(raw: Any, preview: dict[str, Any], attempt: dict[str, Any], plan: 
     reserved_at = _utc(attempt["reserved_at"])
     submitted_order = _order(raw["order_by_client_id"], preview, reserved_at, decision["execution_session"])
     broker_order = _order(raw["order_by_id"], preview, reserved_at, decision["execution_session"])
-    _check(submitted_order == broker_order, "client-ID and order-ID lookups disagree")
+    client_expiry, broker_expiry = submitted_order.pop("expires_at"), broker_order.pop("expires_at")
+    _check(submitted_order == broker_order
+           and (client_expiry is None or broker_expiry is None or client_expiry == broker_expiry),
+           "client-ID and order-ID lookups disagree")
     observed_at, holdings = _account(raw["account"], plan, clear=True)
     expected = {**decision["holdings"], preview["order"]["symbol"]: {"asset_id": broker_order["asset_id"], "qty": "1"}}
     _check((observed_at, 0) > broker_order["filled_at"] and (observed_at, 0) >= broker_order["updated_at"]
@@ -456,7 +467,7 @@ def project(document: Any) -> dict[str, Any]:
         events = doc["events"]
         _check(isinstance(events, list) and len(events) <= 100, "invalid bounded event list")
         decision = preview = entry = approval = attempt = feedback = retired_at = None
-        known_sessions: dict[str, dict[str, str]] = {}
+        known_calendars: list[dict[str, dict[str, str]]] = []
         tip = _digest({"version": VERSION, "plan": plan})
         for event in events:
             _check(isinstance(event, dict), "invalid event")
@@ -465,7 +476,7 @@ def project(document: Any) -> dict[str, Any]:
                 _check(preview is None or feedback is not None, "unresolved preview/reservation blocks a new decision")
                 _check(retired_at is None or _utc(event.get("decided_at")) >= retired_at,
                        "fresh decision predates observed preview expiry")
-                decision = _decision(event, plan, decision, feedback, known_sessions)
+                decision = _decision(event, plan, decision, feedback, known_calendars)
                 preview = _preview(decision, plan)
                 retired_at = None
                 if preview is not None:

@@ -610,3 +610,79 @@ def test_matching_calendar_early_close_allows_split_adjusted_overlap_restatement
     result = project({"plan": plan(), "events": [first, followup]})
     assert result["status"] == "hold" and result["decision"]["previous_decision_sha256"]
     assert result["decision"]["signal_date"] == trade["date"]
+
+
+@pytest.mark.parametrize("kind", ["omit_signal_day", "insert_known_holiday"])
+def test_followup_preserves_all_session_dates_within_previously_observed_calendar_ranges(kind, chain):
+    doc, _, approval, reserve, receipt, followup = chain
+    first = doc["events"][0]["market"]
+    next_market = followup["market"]
+    positive = doc | {"events": doc["events"] + [approval, reserve, receipt, followup]}
+    assert project(positive)["status"] == "follow_up_observed"
+    if kind == "omit_signal_day":
+        # Keep the expected length but remove the known signal day everywhere, substituting an older day.
+        missing = first["sessions"][-2]["date"]
+        index = next(i for i, row in enumerate(next_market["sessions"]) if row["date"] == missing)
+        next_market["sessions"].pop(index)
+        next_market["sessions"].insert(0, deepcopy(first["sessions"][0]))
+        for symbol, bars in next_market["bars"].items():
+            bars.pop(index)
+            bars.insert(0, deepcopy(first["bars"][symbol][0]))
+    else:
+        # Natural roll-off is allowed; pretending an explicitly covered holiday had a session is not.
+        holiday = date(2025, 7, 4)
+        next_market["sessions"].pop(0)
+        index = next(i for i, row in enumerate(next_market["sessions"]) if row["date"] > holiday.isoformat())
+        next_market["sessions"].insert(index, {
+            "date": holiday.isoformat(), "open": datetime.combine(holiday, time(9, 30), NY).isoformat(),
+            "close": datetime.combine(holiday, time(16), NY).isoformat(),
+        })
+        for bars in next_market["bars"].values():
+            bars.pop(0)
+            bars.insert(index, {**bars[index - 1], "t": datetime.combine(holiday, time(), NY).isoformat()})
+    assert len(next_market["sessions"]) == 221
+    assert all(len(bars) == 220 for bars in next_market["bars"].values())
+    with pytest.raises(ValueError, match="exchange session facts contradict"):
+        project(positive)
+
+
+@pytest.mark.parametrize(("key", "value"), [("group_id", "not-a-simple-order"), ("group_role", "parent")])
+def test_simple_limit_rejects_native_group_membership_in_either_readback(key, value, chain):
+    doc, _, approval, reserve, receipt, _ = chain
+    doc["events"] += [approval, reserve, receipt]
+    # An order can have order_class=simple while carrying incompatible group metadata.
+    receipt["order_by_client_id"][key] = value
+    with pytest.raises(ValueError, match="execution facts incompatible"):
+        project(doc)
+    del receipt["order_by_client_id"][key]
+    receipt["order_by_id"][key] = value
+    with pytest.raises(ValueError, match="execution facts incompatible"):
+        project(doc)
+
+
+@pytest.mark.parametrize("case", ["before_fill", "submicro_before_fill", "disagree", "agree", "only_one", "null"])
+def test_native_expiry_never_precedes_fill_and_known_expiry_facts_agree(case, chain):
+    doc, _, approval, reserve, receipt, _ = chain
+    trade = doc["events"][0]["market"]["sessions"][-1]
+    client, broker = receipt["order_by_client_id"], receipt["order_by_id"]
+    doc["events"] += [approval, reserve, receipt]
+    client.update(group_id=None, group_role=None, expires_at=ts(trade, "close"))
+    broker.update(expires_at=ts(trade, "close"))
+    if case == "before_fill":
+        broker["expires_at"] = ts(trade, "open", 19)
+    elif case == "submicro_before_fill":
+        fill_start = ts(trade, "open", 20)
+        for order in (client, broker):
+            order["filled_at"] = order["updated_at"] = _fraction(fill_start, "000000009")
+            order["expires_at"] = _fraction(fill_start, "000000008")
+    elif case == "disagree":
+        broker["expires_at"] = ts(trade, "close", -10)
+    elif case == "only_one":
+        del broker["expires_at"]
+    elif case == "null":
+        client["expires_at"] = broker["expires_at"] = None
+    if case in ("before_fill", "submicro_before_fill", "disagree"):
+        with pytest.raises(ValueError, match="reported expiry|lookups disagree"):
+            project(doc)
+    else:
+        assert project(doc)["status"] == "fill_reconciled"
