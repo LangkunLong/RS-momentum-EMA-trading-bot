@@ -94,13 +94,11 @@ class FrozenJournal:
     def read(self, kind):
         return [r for r in self.rows if r["event_type"] == kind]
 
-    def find(self, event_type, field, value):
-        # Structural compatibility with the trusted settlement verifier, with no write API.
-        return [r for r in self.read(event_type) if r["payload"].get(field) == value]
-
-
 def verify_trial_identity(trial):
     """Reconstruct the complete manual preregistration without an output path or journal."""
+    require(type(trial["context"]) is dict and type(trial["proposal"]) is dict
+            and type(trial["sessions"]) is list and type(trial["warmup"]) is list,
+            "Manual trial context, proposal and input collections have invalid types.")
     prepared_at = shadow._utc(trial["prepared_at"])
     registered_at = shadow._utc(trial["registered_at"])
     require(prepared_at == registered_at, "Manual preparation and registration times must match.")
@@ -131,7 +129,8 @@ def observations(rows, sessions, symbols, *, gaps=False):
                 "Capture timestamp does not match the frozen session.")
         if gaps:
             missed = record["missing_symbols"]
-            require(bool(missed) and sorted(set(missed)) == missed and set(missed) <= set(symbols),
+            require(type(missed) is list and bool(missed) and all(type(symbol) is str for symbol in missed)
+                    and sorted(set(missed)) == missed and set(missed) <= set(symbols),
                     "Recorded gap does not match the frozen cohort.")
         else:
             bars = record["bars"]
@@ -194,19 +193,19 @@ def policy_comparison(receipts, diagnostics, dates):
     return rows
 
 
-def verify_receipt_envelopes(receipts, trial, feedback):
+def verify_receipt_envelopes(receipts, trial, forward):
     # Bind each event envelope to the same identity as _policy_receipts,
     # without calling its cache or write path.
-    scope = m1.content_hash({"trial": feedback["trial_sha256"],
-                             "forward_observations": feedback["observation_sha256"]})
-    start, end = feedback["window"]
+    scope = m1.content_hash({"trial": m1.content_hash(trial),
+                             "forward_observations": m1.content_hash(forward)})
+    start, end = forward[0]["date"], forward[-1]["date"]
     for arm in ARM_NAMES:
         policy_hash = m1.policy_hash(shadow.PolicySpec(**trial[arm]))
         for scenario in SCENARIOS:
             event_id = f"{arm}:{scenario}"
             event = receipts[event_id]
             expected = {
-                "result_sha256": feedback["receipts"][arm][scenario],
+                "result_sha256": m1.content_hash(event["result"]),
                 "policy_hash": policy_hash,
                 "scope_sha256": scope,
                 "evaluation_key": f"{scope}:{start}:{end}:{policy_hash}:{scenario}",
@@ -224,7 +223,8 @@ def verify_receipt_replay(receipts, trial, forward, diagnostics):
     require(diagnostics.keys() == ARM_NAMES.keys(), "Unexpected diagnostics arms.")
     for arm in ARM_NAMES:
         policy = shadow.PolicySpec(**trial[arm])
-        require(diagnostics[arm].keys() == set(SCENARIOS), "Unexpected diagnostics scenarios.")
+        require(type(diagnostics[arm]) is dict and diagnostics[arm].keys() == set(SCENARIOS),
+                "Unexpected diagnostics scenarios.")
         for scenario in (BASE_COST_SCENARIO, STRESS_COST_SCENARIO):
             scenario_id = scenario.scenario_id
             event_id = f"{arm}:{scenario_id}"
@@ -367,9 +367,11 @@ def snapshot(database: Path):
         order = [phases[row["event_type"]] for row in journal.rows]
         require(order == sorted(order), "Capture and settlement event phases are out of order.")
         root = initial[0]["payload"]
-        trial = root["identity"]
         require(root.keys() == {"schema_version", "identity"} and type(root["schema_version"]) is int
-                and root["schema_version"] == 1 and trial["kind"] == "price_volume_shadow"
+                and root["schema_version"] == 1 and type(root["identity"]) is dict,
+                "Unexpected manual registration schema.")
+        trial = root["identity"]
+        require(trial["kind"] == "price_volume_shadow"
                 and trial["version"] == shadow.SHADOW_VERSION and trial["source"] == "fixture"
                 and trial["source_hashes"] == shadow._source_hashes()
                 and m1.content_hash(trial["source_hashes"]) == SOURCE_HASHES_SHA256
@@ -419,16 +421,20 @@ def snapshot(database: Path):
                 and settled[0]["sequence"] == len(journal.rows),
                 "Settlement does not match capture coverage or feedback is duplicated.")
         keys = [event["payload"]["event_id"] for event in evaluated]
-        require(sorted(keys) == sorted(KEYS), "Expected one receipt for each of the six arm/scenario combinations.")
+        require(keys == KEYS, "Expected the six receipts in pinned arm/scenario evaluation order.")
         payload = settled[0]["payload"]
-        require(payload.keys() == {"feedback", "diagnostics"}, "Unexpected settlement fields.")
-        shadow._verify_settled_feedback(journal, trial, forward, payload)
+        require(payload.keys() == {"feedback", "diagnostics"}
+                and type(payload["feedback"]) is dict and type(payload["diagnostics"]) is dict,
+                "Unexpected settlement schema.")
         feedback, diagnostics = payload["feedback"], payload["diagnostics"]
         receipts = {event["payload"]["event_id"]: event["payload"] for event in evaluated}
-        verify_receipt_envelopes(receipts, trial, feedback)
-        comparison = policy_comparison(receipts, diagnostics, dates)
+        # Never pass saved nested structures to the trusted evaluator/diagnostic
+        # calculation. First compare complete results and packets against fresh
+        # outputs. Only then are the verified structures safe to dereference.
         verify_receipt_replay(receipts, trial, forward, diagnostics)
+        verify_receipt_envelopes(receipts, trial, forward)
         verify_feedback_derivation(receipts, trial, forward, diagnostics, feedback)
+        comparison = policy_comparison(receipts, diagnostics, dates)
         p0 = receipts["incumbent:base"]
         account = p0_account(p0["result"], p0["result_sha256"],
                              diagnostics["incumbent"]["base"], sessions)

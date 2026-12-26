@@ -389,7 +389,7 @@ def test_rehashed_summary_must_match_equity_and_trades(field, value, database, t
     assert snapshot(database)["status"] == "settled"
     view = snapshot(candidate)
     assert view["status"] == "mismatch" and view["feedback"] is None and view["account"] is None
-    assert view["reason"] == f"Saved accounting metric mismatch for candidate:stress: {field}."
+    assert view["reason"] == "Saved evaluator result does not reproduce for candidate:stress."
 
 
 def rebind_result(original, event_id, replacement):
@@ -577,3 +577,91 @@ def test_event_count_is_bounded(database, tmp_path):
     view = snapshot(target)
     assert view["status"] == "mismatch" and view["feedback"] is None and view["account"] is None
     assert view["reason"] == "Source exceeds the prototype event limit."
+
+
+@pytest.mark.parametrize("adjacent", range(len(KEYS) - 1))
+def test_adjacent_receipt_swap_rejected_despite_unchanged_payloads(adjacent, database, tmp_path):
+    def mutate(original):
+        altered = list(original)
+        indices = [i for i, (_, kind, _) in enumerate(original) if kind == "policy_evaluated"]
+        a, b = indices[adjacent:adjacent + 2]
+        seq_a, kind_a, raw_a = altered[a]
+        seq_b, kind_b, raw_b = altered[b]
+        altered[a] = (seq_a, kind_a, raw_b)
+        altered[b] = (seq_b, kind_b, raw_a)
+        return altered
+
+    target = separate_fixture(database, tmp_path / "swapped-receipts.sqlite3", mutate)
+    assert rows(target)[-1] == rows(database)[-1]
+    view = snapshot(target)
+    assert view["status"] == "mismatch" and view["feedback"] is None and view["account"] is None
+    assert view["reason"] == "Expected the six receipts in pinned arm/scenario evaluation order."
+
+
+@pytest.fixture(scope="module")
+def retried_database(tmp_path_factory):
+    return generate(tmp_path_factory.mktemp("typed-gap-retry") / "journal", retry_gap=True)
+
+
+@pytest.mark.parametrize(("event", "path", "replacement"), (
+    ("campaign_started", ("identity",), []),
+    ("campaign_started", ("identity", "context"), []),
+    ("campaign_started", ("identity", "context", "evaluation_packet"), None),
+    ("campaign_started", ("identity", "proposal"), 1),
+    ("campaign_started", ("identity", "proposal", "changes"), []),
+    ("campaign_started", ("identity", "proposal", "prediction"), None),
+    ("campaign_started", ("identity", "proposal", "evidence_ids"), "warmup"),
+    ("campaign_started", ("identity", "sessions"), None),
+    ("campaign_started", ("identity", "sessions", 0), []),
+    ("campaign_started", ("identity", "warmup"), {}),
+    ("campaign_started", ("identity", "warmup", 0), 4),
+    ("campaign_started", ("identity", "warmup", 0, "bars"), None),
+    ("campaign_started", ("identity", "warmup", 0, "bars", 0), []),
+    ("campaign_started", ("identity", "source_hashes"), None),
+    ("campaign_started", ("identity", "incumbent"), []),
+    ("shadow_observation", ("bars",), None),
+    ("shadow_observation", ("bars", 0), "AAA"),
+    ("shadow_observation", ("recorded_at",), []),
+    ("shadow_gap", ("missing_symbols",), "AAA"),
+    ("shadow_gap", ("missing_symbols",), [{}]),
+    ("policy_evaluated", ("event_id",), []),
+    ("policy_evaluated", ("result",), None),
+    ("policy_evaluated", ("result", "metrics"), []),
+    ("policy_evaluated", ("result", "scenario"), 7),
+    ("policy_evaluated", ("result", "coverage_warnings"), None),
+    ("policy_evaluated", ("result", "fills", 0), []),
+    ("shadow_feedback", ("feedback",), []),
+    ("shadow_feedback", ("feedback", "receipts"), None),
+    ("shadow_feedback", ("feedback", "hypothesis_outcome"), "supported"),
+    ("shadow_feedback", ("diagnostics",), None),
+    ("shadow_feedback", ("diagnostics", "incumbent"), []),
+    ("shadow_feedback", ("diagnostics", "incumbent", "base"), 2),
+    ("shadow_feedback", ("diagnostics", "incumbent", "base", "coverage"), None),
+))
+def test_malformed_nested_structures_fail_closed(event, path, replacement, database, retried_database, tmp_path):
+    fixture = retried_database if event == "shadow_gap" else database
+
+    def mutate(original):
+        altered = list(original)
+        i = next(i for i, (_, kind, _) in enumerate(original) if kind == event)
+        seq, kind, raw = original[i]
+        payload = json.loads(raw)
+        obj = payload
+        for key in path[:-1]:
+            obj = obj[key]
+        obj[path[-1]] = replacement
+        altered[i] = (seq, kind, json.dumps(payload))
+        return altered
+
+    target = separate_fixture(fixture, tmp_path / "malformed-structure.sqlite3", mutate)
+    before = target.read_bytes()
+    view = snapshot(target)
+    assert target.read_bytes() == before
+    assert view["status"] == "mismatch" and view["feedback"] is None and view["comparison"] == []
+    assert view["account"] is None
+    if path == ("identity", "context"):
+        # The actual CLI must produce an ordinary fail-closed artifact, not a traceback.
+        out = tmp_path / "report"
+        result = cli(target, out)
+        assert result.stdout.strip() == "mismatch" and not result.stderr
+        assert "Outcome unavailable" in (out / "rsi-bot-replay.html").read_text(encoding="utf-8")

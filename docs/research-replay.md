@@ -28,7 +28,8 @@ and malformed rows are rejected. It withholds outcomes
 when manual registration does not reconstruct, session or intake timestamps are not
 in order, or a gap comes after the session was captured. Before displaying outcomes,
 it reruns the six frozen simulations in memory using the pinned evaluator and its
-base/stress costs. Every recorded result, including fills, accounting, diagnostics,
+base/stress costs, in exact recorded arm/scenario order. Every recorded result,
+including fills, accounting, diagnostics,
 and settled feedback, must match the reconstructed evidence. This reads only the
 synthetic input, makes no external calls, and does not write or re-settle the source journal.
 The display supports only a maximum-drawdown decrease hypothesis. The digests check
