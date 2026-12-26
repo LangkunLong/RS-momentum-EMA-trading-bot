@@ -71,6 +71,11 @@ both independent readbacks must agree if both supply it. Broker timestamps suppo
 | Native FILL row | `activity_type`, `id`, `order_id`, `symbol`, `side`, `type`, `transaction_time`, `qty`, `price`, `cum_qty`, `leaves_qty`. Preserve exact native amounts and timestamps. |
 | Positions/orders | Complete contemporaneous before- and after-order snapshots. Only the target holding may change, from absent to a native long US-equity position of exactly +1 share with the same asset ID as both order readbacks. No FILL for another order in the target symbol within the queried window. |
 
+Every FILL row in the complete query must be structurally valid before filtering by order or symbol.
+Noncanonical or missing identifiers or symbols, invalid side/quantity/price/status or inconsistent timestamps make the entire
+receipt unverifiable. A valid different-symbol activity can be ignored for target-fill accounting, subject to unchanged
+other positions; any other order's FILL in the target symbol is rejected.
+
 A filled status alone is insufficient. An exact duplicate FILL row is counted once; conflicting duplicate IDs or receipts are rejected. Fully filled upon settlement with one or several executions is permitted only if the cumulative quantity and leaves fields reconcile exactly to one share, both native order views agree with no conflicting cancellation, expiry, failure or replacement facts, fills were in-session and at/below the approved limit, the weighted price agrees with the broker aggregate to at least four decimal places (nearest rounding), and before/after holdings reconcile. Unknown, pending, partial, canceled, replaced, missing or mismatched results never produce full feedback. Omitted fields, inaccessible pages, unavailable authenticated account identity, and unclear timestamps are blockers, not values to infer. Verify the connector exposes the required native fields and terminal-page behavior in a supervised run; the offline tests do not establish that it does. Do not use a different broker/endpoint merely to obtain a missing field.
 
 Once a receipt passes, append a new `decision` on a later finalized market session with a new complete account snapshot matching the reconciled holdings.

@@ -686,3 +686,45 @@ def test_native_expiry_never_precedes_fill_and_known_expiry_facts_agree(case, ch
             project(doc)
     else:
         assert project(doc)["status"] == "fill_reconciled"
+
+
+@pytest.mark.parametrize(("changed", "value"), [
+    ("symbol", None), ("symbol", "aaa"), ("symbol", "BBB "), ("order_id", None), ("order_id", ""),
+    ("id", " bad"), ("side", None), ("side", "BUY"), ("qty", "0"), ("qty", "NaN"),
+    ("price", "-1"), ("cum_qty", "0.5"), ("leaves_qty", "-1"), ("type", "pending"),
+    ("type", "partial_fill"), ("order_status", "canceled"), ("activity_type", "TRANS"),
+    ("transaction_time", None),
+])
+def test_all_other_order_activity_rows_are_validated_before_symbol_filtering(changed, value, chain):
+    doc, _, approval, reserve, receipt, _ = chain
+    query = receipt["fill_query"]
+    row = query["pages"][0]["rows"][0]
+    unrelated = {**row, "id": "other-fill", "order_id": "other-order", "symbol": "BBB", "side": "sell",
+                 "order_status": "filled"}
+    unrelated[changed] = value
+    query["page_size"] = 2
+    query["pages"][0]["rows"].append(unrelated)
+    query["pages"][-1]["page_token"] = unrelated["id"]
+    doc["events"] += [approval, reserve, receipt]
+    with pytest.raises(ValueError):
+        project(doc)
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+def test_valid_other_symbol_fills_are_ignored_but_valid_other_target_order_is_rejected(side, chain):
+    doc, _, approval, reserve, receipt, _ = chain
+    query = receipt["fill_query"]
+    row = query["pages"][0]["rows"][0]
+    unrelated = {**row, "id": "other-fill", "order_id": "other-order", "symbol": "BBB", "side": side,
+                 "qty": "2", "cum_qty": "2", "order_status": "filled"}
+    # A complete second page with valid unrelated activity; the last token still binds to the last activity.
+    query["pages"][-1]["rows"] = [unrelated]
+    query["pages"].append({"page_token": unrelated["id"], "rows": []})
+    doc["events"] += [approval, reserve, receipt]
+    result = project(doc)
+    assert result["status"] == "fill_reconciled"
+    assert result["feedback"]["fill_ids"] == [row["id"]]
+    assert result["feedback"]["weighted_fill_price"] == "108"
+    unrelated["symbol"] = row["symbol"]
+    with pytest.raises(ValueError, match="additional order filled for the target symbol"):
+        project(doc)

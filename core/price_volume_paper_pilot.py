@@ -389,20 +389,31 @@ def _fill_pages(raw: Any, preview: dict[str, Any], order: dict[str, Any],
         for row in rows:
             fields = "activity_type id order_id symbol side type transaction_time qty price cum_qty leaves_qty"
             row = _shape(row, fields, "native FILL activity", native=True)
+            # Do not ignore a malformed unrelated row: its purported symbol cannot be trusted to
+            # establish that the complete account activity window excludes a second target order.
             identifier = _token(row["id"], "FILL id")
+            row_order_id = _token(row["order_id"], "FILL order id")
+            symbol = _symbol(row["symbol"])
+            quantity, price = _number(row["qty"], "FILL quantity"), _number(row["price"], "FILL price")
+            cumulative = _number(row["cum_qty"], "FILL cumulative quantity")
+            remaining = _number(row["leaves_qty"], "FILL leaves quantity", positive=False)
+            instant = _broker_time(row["transaction_time"])
+            _check(row["activity_type"] == "FILL" and row["side"] in ("buy", "sell")
+                   and (start, 0) < instant < (end, 0) and quantity <= cumulative and price > 0
+                   and remaining >= 0 and row["type"] == ("fill" if remaining == 0 else "partial_fill")
+                   and row.get("order_status") in (None, "filled" if remaining == 0 else "partially_filled"),
+                   "invalid native FILL activity")
             signature = _digest(row)
             if identifier in seen:
                 _check(seen[identifier] == signature, "conflicting FILL activity with duplicate ID")
                 continue
             seen[identifier] = signature
-            instant = _broker_time(row["transaction_time"])
-            _check(row["activity_type"] == "FILL" and last_timestamp <= instant and (start, 0) < instant < (end, 0),
-                   "invalid or out-of-order FILL activity")
+            _check(last_timestamp <= instant, "out-of-order FILL activity")
             last_timestamp = instant
-            if row["order_id"] != order["id"]:
-                _check(row["symbol"] != preview["order"]["symbol"], "additional order filled for the target symbol")
+            if row_order_id != order["id"]:
+                _check(symbol != preview["order"]["symbol"], "additional order filled for the target symbol")
                 continue
-            _check(row["symbol"] == preview["order"]["symbol"] and row["side"] == "buy"
+            _check(symbol == preview["order"]["symbol"] and row["side"] == "buy"
                    and order["submitted_at"] <= instant <= order["filled_at"],
                    "FILL does not match approved symbol, side or timestamps")
             target.append(row)
