@@ -193,6 +193,7 @@ Use `prepare` to create a separate pre-audit prefix; see the [operating guide](d
 - `core/price_volume_model.py`: bounded OpenRouter and OpenAI transports.
 - `price_volume_shadow.py`: prepare the evidence, preregister one proposal, collect observations, simulate, and inspect results.
 - `scripts/`: complete-bar derivation and offline scripted demonstration.
+- [Offline research replay and paper-trace prototype](docs/research-replay.md): read-only synthetic evidence dashboard and receipt-linkage checks (#198).
 - `tests/`: synthetic fixtures and M1 evaluator, controller and dataset-builder tests.
 
 Git does not preserve external datasets or journals; their custody and backups must be verified separately. The frozen campaign source and historical tracked materials remain available in Git history.

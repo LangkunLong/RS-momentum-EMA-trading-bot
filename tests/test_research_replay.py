@@ -1,0 +1,330 @@
+"""Focused acceptance tests for the detached, synthetic-only research snapshot."""
+from collections import Counter
+from contextlib import closing
+from decimal import Decimal, ROUND_HALF_UP
+from hashlib import sha256
+from html.parser import HTMLParser
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+
+import pytest
+
+from core.price_volume_agents import canonical_json_bytes, content_hash
+from scripts.research_replay.generate import generate
+from scripts.research_replay.project import KEYS, SOURCE_REVISION, SOURCE_TREE, snapshot
+
+@pytest.fixture(scope="module")
+def database(tmp_path_factory):
+    return generate(tmp_path_factory.mktemp("synthetic-replay") / "journal")
+
+
+def rows(database):
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro&immutable=1", uri=True)) as con:
+        return con.execute(
+            "SELECT sequence, event_type, payload_json FROM events ORDER BY sequence"
+        ).fetchall()
+
+
+def separate_fixture(database, target, transform):
+    # Create delayed/invalid variants in fresh databases; never edit the positive fixture.
+    assert not target.exists() and target != database
+    mutated = transform(rows(database))
+    with closing(sqlite3.connect(target)) as con, con:
+        con.execute("CREATE TABLE events (sequence INTEGER PRIMARY KEY, event_type TEXT NOT NULL, payload_json TEXT NOT NULL)")
+        con.executemany("INSERT INTO events VALUES (?, ?, ?)", mutated)
+    return target
+
+
+def cents(value):
+    return Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def cli(database, output, *, check=True):
+    return subprocess.run(
+        [sys.executable, "-m", "scripts.research_replay.render", str(database), str(output)],
+        capture_output=True, text=True, check=check,
+    )
+
+
+class Markup(HTMLParser):
+    def __init__(self, text):
+        super().__init__()
+        self.tags = []
+        self.ids = []
+        self.feed(text)
+
+    def handle_starttag(self, tag, attrs):
+        self.tags.append(tag)
+        assert not any(name.startswith("on") or name in {"src", "href", "srcdoc", "action"} for name, _ in attrs)
+        self.ids.extend(value for name, value in attrs if name == "id")
+
+
+def test_renderer_is_deterministic_immutable_and_standalone(database, tmp_path):
+    raw_before = database.read_bytes()
+    before = rows(database)
+    assert Counter(row[1] for row in before) == {
+        "campaign_started": 1, "shadow_observation": 20, "policy_evaluated": 6, "shadow_feedback": 1,
+    }
+    left = tmp_path / "left"
+    right = tmp_path / "right"
+    assert cli(database, left).stdout.strip() == cli(database, right).stdout.strip() == "settled"
+    for filename in ("rsi-bot-replay.html", "view.json"):
+        assert (left / filename).read_bytes() == (right / filename).read_bytes()
+    html = (left / "rsi-bot-replay.html").read_text("utf-8")
+    json_bytes = (left / "view.json").read_bytes()
+    assert json_bytes == canonical_json_bytes(json.loads(json_bytes)) + b"\n"
+    assert cli(database, left, check=False).returncode != 0  # Refuses output reuse.
+    assert raw_before == database.read_bytes() and before == rows(database)
+    assert not any(Path(str(database) + suffix).exists() for suffix in ("-wal", "-shm", "-journal"))
+    markup = Markup(html)
+    assert not set(markup.tags) & {"script", "iframe", "object", "embed", "form", "link"}
+    assert len(markup.ids) == len(set(markup.ids))
+
+
+def test_one_reconciled_account_six_separate_receipts_and_grounded_explanation(database, tmp_path):
+    target = tmp_path / "display"
+    cli(database, target)
+    view = json.loads((target / "view.json").read_bytes())
+    html = (target / "rsi-bot-replay.html").read_text("utf-8")
+    assert view["source"] == "fixture" and view["source_revision"] == SOURCE_REVISION
+    assert view["source_tree"] == SOURCE_TREE and view["database_sha256"] == sha256(database.read_bytes()).hexdigest()
+    assert view["search_seed"] == 174
+    assert view["coverage"] == {
+        "captured": 20, "expected": 20, "gap_reports": 0, "last_recorded_at": "2020-11-10T23:00:00+00:00",
+        "latest_close": "2020-11-10T21:00:00+00:00", "latest_date": "2020-11-10", "unresolved": [],
+        "valuation_date": "2020-11-10", "window": ["2020-10-14", "2020-11-10"],
+    }
+    assert view["snapshot_clock"] == "2020-11-10T23:30:00+00:00"
+    journal_receipts = {
+        p["event_id"]: p for _, kind, raw in rows(database) if kind == "policy_evaluated" for p in [json.loads(raw)]
+    }
+    assert [r["receipt_id"] for r in view["comparison"]] == KEYS
+    assert len({r["receipt_sha256"] for r in view["comparison"]}) == 6
+    for r in view["comparison"]:
+        event = journal_receipts[r["receipt_id"]]
+        assert r["receipt_sha256"] == event["result_sha256"] == content_hash(event["result"])
+        assert r["policy_sha256"] == event["policy_hash"]
+        assert r["total_return"] == event["result"]["metrics"]["total_return"]
+        assert r["receipt_sha256"] in html and r["policy_sha256"] in html
+    account = view["account"]
+    assert account["receipt_id"] == "incumbent:base"
+    assert account["receipt_sha256"] == journal_receipts["incumbent:base"]["result_sha256"]
+    assert account["last_valuation"] == journal_receipts["incumbent:base"]["result"]["last_valuation"]
+    assert cents(account["last_valuation"]["equity"]) == Decimal("99960.04")
+    assert cents(account["last_valuation"]["cash"]) == Decimal("99960.04")
+    assert cents(account["invested_value"]) == cents(account["unrealized_pnl"]) == Decimal("0.00")
+    assert cents(account["realized_pnl"]) == Decimal("-39.96")
+    assert cents(account["initial_equity"] + sum(f["cash_delta"] for f in account["fills"])) == Decimal("99960.04")
+    ids = [fill["fill_id"] for fill in account["fills"]]
+    assert len(set(ids)) == len(ids) == 2
+    assert all(fill_id.startswith(account["receipt_sha256"] + ":") for fill_id in ids)
+    buy, sell = account["fills"]
+    assert buy["side"] == "BUY" and buy["exit_reason"] is None
+    assert sell["side"] == "SELL" and sell["exit_reason"] == "prior_low_break"
+    assert "prior low break" in html
+    assert set(buy) == set(sell)
+    assert not ({"reason", "entry_reason", "explanation", "rationale", "why"} & set(buy))
+    reason = view["feedback"]["prediction"]["rationale"]
+    assert reason in html and view["feedback"]["hypothesis_outcome"]["verdict"] == "rejected"
+    baseline = journal_receipts["incumbent:base"]["result"]["policy"]
+    assert baseline["volume_multiplier"] == 1.5 and baseline["breakout_sessions"] == 20
+    for arm, key, value, unit in (("candidate", "volume_multiplier", 2.0, "×"),
+                                   ("search", "breakout_sessions", 10, " sessions")):
+        persisted = journal_receipts[f"{arm}:base"]["result"]["policy"]
+        assert persisted[key] == value
+        assert f'<td class="">{baseline[key]}{unit}</td><td class="">{persisted[key]}{unit}</td>' in html
+    assert all(token in html for token in (
+        "Offline synthetic replay", "not live market data", "not an Alpaca balance", "No follow-up ran",
+        "Market session close", "Recorded intake", "Fixed display clock", "20 of 20 sessions captured",
+        "P0 incumbent", "Candidate", "Seeded control", "no broker connection",
+        "Recorded policy changes", "not reasons for individual fills",
+        "does not record an entry rationale for individual fills",
+    ))
+    assert html.count("P0/base replay ledger") == 1
+
+
+@pytest.mark.parametrize(("case", "expected"), (
+    ("incomplete", "incomplete"),
+    ("gapped", "gapped"),
+    ("waiting", "awaiting settlement"),
+    ("sequence-gap", "mismatch"),
+    ("missing-receipt", "mismatch"),
+    ("duplicate-receipt", "mismatch"),
+    ("stress-digest", "mismatch"),
+    ("capture-time", "mismatch"),
+))
+def test_unverified_journals_cannot_surface_account_or_settlement(case, expected, database, tmp_path):
+    def mutate(original):
+        if case == "incomplete":
+            return original[:8]
+        if case == "gapped":
+            seq, _, raw = original[8]
+            p = json.loads(raw)
+            p.pop("bars")
+            p["missing_symbols"] = ["AAA"]
+            return original[:8] + [(seq, "shadow_gap", json.dumps(p))]
+        if case == "waiting":
+            return original[:21]
+        if case == "sequence-gap":
+            return original[:8] + original[9:]
+        if case == "missing-receipt":
+            return [(i, kind, raw) for i, (_, kind, raw) in enumerate(original[:24] + original[25:], 1)]
+        if case == "duplicate-receipt":
+            dup = original[:24] + [original[23]] + original[25:]
+            return [(i, kind, raw) for i, (_, kind, raw) in enumerate(dup, 1)]
+        if case in {"stress-digest", "capture-time"}:
+            idx = 24 if case == "stress-digest" else 8
+            seq, kind, raw = original[idx]
+            payload = json.loads(raw)
+            if case == "stress-digest":
+                assert payload["event_id"] == "candidate:stress"  # P0/base is unchanged.
+                payload["result"]["metrics"]["final_equity"] += 1000.0
+                payload["result_sha256"] = content_hash(payload["result"])
+            else:
+                payload["recorded_at"] = "2020-10-23T01:00:00+00:00"  # Before actual market close.
+            return original[:idx] + [(seq, kind, json.dumps(payload))] + original[idx+1:]
+        pytest.fail("missing test mutation")
+
+    source = separate_fixture(database, tmp_path / "variant.sqlite3", mutate)
+    target = tmp_path / "rendered"
+    crc = sha256(source.read_bytes()).hexdigest()
+    assert cli(source, target).stdout.strip() == expected
+    assert sha256(source.read_bytes()).hexdigest() == crc
+    view = json.loads((target / "view.json").read_bytes())
+    html = (target / "rsi-bot-replay.html").read_text("utf-8")
+    assert view["status"] == expected and view["account"] is None and view["comparison"] == []
+    assert view["feedback"] is None
+    assert "Outcome unavailable" in html
+    assert all(label not in html for label in (
+        "Closing equity", "Available cash", "Simulated fills", "All six verified evaluator receipts",
+        "Verdict:", "$99,960.04", "Recorded policy changes",
+    ))
+
+
+@pytest.mark.parametrize("field", ("result_sha256", "policy_hash", "scope_sha256", "evaluation_key"))
+def test_stress_receipt_envelope_mismatch_withholds_all_results(field, database, tmp_path):
+    def mutate(original):
+        changed = []
+        for index, (seq, kind, raw) in enumerate(original):
+            if kind == "policy_evaluated" and (event := json.loads(raw))["event_id"] == "candidate:stress":
+                assert field in event
+                event[field] = "0" * 64
+                changed.append(index)
+                yield seq, kind, json.dumps(event)
+            else:
+                yield seq, kind, raw
+        assert len(changed) == 1  # Only this envelope; P0, the stress result body and feedback are untouched.
+
+    original = rows(database)
+    original_digest = sha256(database.read_bytes()).hexdigest()
+    target = separate_fixture(database, tmp_path / "bad-envelope.sqlite3", mutate)
+    modified = rows(target)
+    differing = [(before, after) for before, after in zip(original, modified, strict=True) if before != after]
+    ((_, _, before), (_, _, after)), = differing
+    before, after = json.loads(before), json.loads(after)
+    assert before["event_id"] == after["event_id"] == "candidate:stress"
+    assert before.pop(field) != after.pop(field) and before == after
+
+    out = tmp_path / "rendered"
+    before_bytes = target.read_bytes()
+    assert cli(target, out).stdout.strip() == "mismatch"
+    assert target.read_bytes() == before_bytes
+    assert sha256(database.read_bytes()).hexdigest() == original_digest
+    view = json.loads((out / "view.json").read_bytes())
+    assert view["status"] == "mismatch"
+    assert view["reason"] == f"Saved receipt envelope mismatch for candidate:stress: {field}."
+    assert view["account"] is None and view["comparison"] == [] and view["feedback"] is None
+    html = (out / "rsi-bot-replay.html").read_text("utf-8")
+    assert "Outcome unavailable" in html
+    assert all(label not in html for label in (
+        "Closing equity", "Simulated fills", "All six verified evaluator receipts",
+        "Verdict:", "$99,960.04", "Recorded policy changes",
+    ))
+
+
+def test_open_position_reconciles_without_defaults(tmp_path):
+    database = generate(tmp_path / "open-control", open_lot=True)
+    view = snapshot(database)
+    assert view["status"] == "settled", view
+    account = view["account"]
+    mark, = account["last_valuation"]["positions"]
+    assert mark["ticker"] == "AAA" and mark["quantity"] > 0
+    cash = cents(account["last_valuation"]["cash"])
+    value = cents(mark["market_value"])
+    assert value > 0 and value == cents(account["invested_value"])
+    assert value == cents(Decimal(str(mark["quantity"])) * Decimal(str(mark["last_mark"])))
+    equity = cents(account["last_valuation"]["equity"])
+    assert cash + value == equity
+    assert cents(account["initial_equity"]) + cents(account["realized_pnl"]) + cents(account["unrealized_pnl"]) == equity
+    assert cents(account["unrealized_pnl"]) == cents(mark["unrealized_pnl"])
+
+
+@pytest.mark.parametrize("field", ("hypothesis_outcome", "scores", "comparison", "market_context"))
+def test_rehashed_forged_feedback_is_rejected(field, database, tmp_path):
+    def mutate(original):
+        sequence, kind, raw = original[-1]
+        payload = json.loads(raw)
+        feedback = payload["feedback"]
+        original_digests = feedback["receipts"].copy()
+        if field == "hypothesis_outcome":
+            feedback[field] = {"verdict": "supported", "signed_effects": {"base": 0.5, "stress": 0.5}}
+        elif field == "scores":
+            feedback[field]["candidate"]["utility"] = 5.0
+        elif field == "comparison":
+            feedback[field]["candidate"]["base"] = {}
+        else:
+            feedback[field]["spy_return_forward_window"] = 8.0
+        feedback.pop("evidence_id")
+        feedback["evidence_id"] = f"shadow:{content_hash(feedback)}"
+        assert feedback["receipts"] == original_digests
+        return original[:-1] + [(sequence, kind, json.dumps(payload))]
+
+    candidate = separate_fixture(database, tmp_path / "bad-feedback.sqlite3", mutate)
+    assert rows(candidate)[:-1] == rows(database)[:-1]  # All six receipt rows remain unchanged.
+    assert snapshot(database)["feedback"]["hypothesis_outcome"]["verdict"] == "rejected"
+    view = snapshot(candidate)
+    assert view["status"] == "mismatch"
+    assert view["reason"] == f"Saved feedback does not match verified evidence: {field}."
+    assert view["feedback"] is None and view["account"] is None and view["comparison"] == []
+
+
+def test_optimized_python_still_generates_settled_fixture(tmp_path):
+    output = tmp_path / "optimized-replay"
+    result = subprocess.run([sys.executable, "-O", "-m", "scripts.research_replay.generate", str(output)],
+                            capture_output=True, text=True, check=True)
+    assert Path(result.stdout.strip()) == output / "events.sqlite3"
+    assert snapshot(output / "events.sqlite3")["status"] == "settled"
+
+
+def test_receipt_before_final_capture_is_rejected(database, tmp_path):
+    def mutate(original):
+        reordered = original[:20] + [original[21], original[20]] + original[22:]
+        return [(i, kind, raw) for i, (_, kind, raw) in enumerate(reordered, 1)]
+
+    candidate = separate_fixture(database, tmp_path / "early-receipt.sqlite3", mutate)
+    assert snapshot(database)["status"] == "settled"
+    view = snapshot(candidate)
+    assert view["status"] == "mismatch" and view["feedback"] is None and view["account"] is None
+    assert view["reason"] == "Capture and settlement event phases are out of order."
+
+
+def test_valid_other_hypothesis_cannot_be_mislabeled(database, tmp_path, monkeypatch):
+    from scripts.research_replay import generate as generator
+
+    original = generator._inputs
+
+    def inputs(*args):
+        warmup, plan = original(*args)
+        plan["prediction"].update(metric="closed_trades", direction="increase", minimum_effect=1)
+        return warmup, plan
+
+    monkeypatch.setattr(generator, "_inputs", inputs)
+    alternate = generate(tmp_path / "other-hypothesis")
+    assert rows(alternate)[-1][1] == "shadow_feedback"  # A valid settled journal, outside this display's scope.
+    assert snapshot(database)["status"] == "settled"
+    view = snapshot(alternate)
+    assert view["status"] == "mismatch" and view["feedback"] is None and view["account"] is None
+    assert view["reason"] == "This replay only shows a preregistered maximum-drawdown decrease hypothesis."
